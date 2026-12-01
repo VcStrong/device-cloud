@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/VcStrong/device-cloud/internal/errs"
+	"github.com/VcStrong/device-cloud/internal/netguard"
 	"github.com/VcStrong/device-cloud/internal/store"
 )
 
@@ -41,6 +42,8 @@ type Library struct {
 	maxSize int64
 	keep    int
 	mu      sync.Mutex
+	// HTTPClient 下载 apkUrl 用（带 SSRF 防护，见 netguard）
+	HTTPClient *http.Client
 }
 
 func NewLibrary(db *store.DB, dir string, maxSize int64, keep int) *Library {
@@ -150,7 +153,7 @@ func (l *Library) Upload(r io.Reader) (*Apk, error) {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	l.pruneLocked()
+	l.pruneLocked(id)
 	return l.Get(id)
 }
 
@@ -165,21 +168,31 @@ func (l *Library) Download(ctx context.Context, url string) (*Apk, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	c := l.HTTPClient
+	if c == nil {
+		c = netguard.Client(true, 20*time.Minute)
+	}
+	resp, err := c.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, &netguard.HTTPError{Status: resp.StatusCode}
 	}
 	return l.Upload(resp.Body)
 }
 
-// Referenced 是否被任务引用。
+// Referenced 是否被引用：任务、排队 / 执行中的 Run、执行中的批量安装、群控模板里的 install 步骤。
 func (l *Library) Referenced(id int64) bool {
 	var n int
-	_ = l.db.QueryRow(`SELECT (SELECT COUNT(*) FROM jobs WHERE apk_id=?) + (SELECT COUNT(*) FROM runs WHERE apk_id=? AND status IN ('queued','running'))`, id, id).Scan(&n)
+	p1, p2 := fmt.Sprintf(`%%"apkId":%d,%%`, id), fmt.Sprintf(`%%"apkId":%d}%%`, id)
+	_ = l.db.QueryRow(`SELECT (SELECT COUNT(*) FROM jobs WHERE apk_id=?)
+		+ (SELECT COUNT(*) FROM runs WHERE apk_id=? AND status IN ('queued','running'))
+		+ (SELECT COUNT(*) FROM batch_ops WHERE apk_id=? AND status='running')
+		+ (SELECT COUNT(*) FROM template_versions v JOIN templates t ON t.id=v.template_id WHERE t.deleted_at IS NULL AND (v.steps LIKE ? OR v.steps LIKE ?))
+		+ (SELECT COUNT(*) FROM group_executions WHERE status='running' AND (steps LIKE ? OR steps LIKE ?))`,
+		id, id, id, p1, p2, p1, p2).Scan(&n)
 	return n > 0
 }
 
@@ -198,8 +211,8 @@ func (l *Library) Delete(id int64) (*Apk, error) {
 	return a, nil
 }
 
-// pruneLocked 保留最近 50 个，超出删最旧且没被任务引用的（REQ-012）。
-func (l *Library) pruneLocked() {
+// pruneLocked 保留最近 50 个，超出删最旧且没被引用的（REQ-012）；刚上传的那个不删。
+func (l *Library) pruneLocked(keepID int64) {
 	var total int
 	_ = l.db.QueryRow(`SELECT COUNT(*) FROM apks`).Scan(&total)
 	if total <= l.keep {
@@ -226,7 +239,7 @@ func (l *Library) pruneLocked() {
 		if excess <= 0 {
 			break
 		}
-		if l.Referenced(x.id) {
+		if x.id == keepID || l.Referenced(x.id) {
 			continue
 		}
 		_, _ = l.db.Exec(`DELETE FROM apks WHERE id=?`, x.id)

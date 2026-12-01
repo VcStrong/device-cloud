@@ -90,6 +90,8 @@ type gsession struct {
 	running bool
 	cancel  context.CancelFunc
 	ended   bool
+	wsConns int
+	stop    chan struct{}
 }
 
 type DeviceState struct {
@@ -165,7 +167,7 @@ func (s *Service) Create(p *auth.Principal, deviceIDs []int64, master int64, st 
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	ar, err := s.leases.Acquire(p, ids, lease.AcquireOpts{Purpose: lease.PurposeGroup, Mode: "partial", RefID: id, IP: ip, TTL: 2 * time.Hour})
+	ar, err := s.leases.Acquire(p, ids, lease.AcquireOpts{Purpose: lease.PurposeGroup, Mode: "partial", RefID: id, IP: ip})
 	masterOK := false
 	if ar != nil {
 		for _, l := range ar.Granted {
@@ -194,7 +196,7 @@ func (s *Service) Create(p *auth.Principal, deviceIDs []int64, master int64, st 
 		e.Data = ar
 		return nil, e
 	}
-	gs := &gsession{s: s, id: id, master: master, settings: settings, by: p, devs: map[int64]*devInfo{}, kicked: map[int64]string{}}
+	gs := &gsession{s: s, id: id, master: master, settings: settings, by: p, devs: map[int64]*devInfo{}, kicked: map[int64]string{}, stop: make(chan struct{})}
 	for _, l := range ar.Granted {
 		d, _ := s.dev.Get(l.DeviceID)
 		info := &devInfo{id: l.DeviceID, leaseID: l.ID}
@@ -211,6 +213,7 @@ func (s *Service) Create(p *auth.Principal, deviceIDs []int64, master int64, st 
 	s.mu.Lock()
 	s.sessions[id] = gs
 	s.mu.Unlock()
+	go gs.keepAlive()
 	s.audit.Log(p, ip, "group.create", master, fmt.Sprintf("sessionId=%d devices=%v granted=%d", id, ids, len(ar.Granted)), "ok")
 	v, err := s.Get(id)
 	if v != nil {
@@ -260,17 +263,24 @@ func (gs *gsession) end() {
 		return
 	}
 	gs.ended = true
+	close(gs.stop)
 	if gs.cancel != nil {
 		gs.cancel()
 	}
 	var leases []int64
+	var shells []*adb.ShellSession
 	for _, d := range gs.devs {
 		leases = append(leases, d.leaseID)
 		if d.shell != nil {
-			d.shell.Close()
+			shells = append(shells, d.shell)
+			d.shell = nil
 		}
 	}
 	gs.mu.Unlock()
+	// 锁外关 shell：Close 会杀进程，正在跑的 Run 立即返回，不会卡住广播
+	for _, sh := range shells {
+		sh.Close()
+	}
 	s := gs.s
 	s.mu.Lock()
 	delete(s.sessions, gs.id)
@@ -290,12 +300,74 @@ func (gs *gsession) kick(deviceID int64, reason string) {
 	}
 	gs.kicked[deviceID] = reason
 	d := gs.devs[deviceID]
-	if d.shell != nil {
-		d.shell.Close()
-		d.shell = nil
-	}
+	sh := d.shell
+	d.shell = nil
 	gs.mu.Unlock()
+	if sh != nil {
+		sh.Close()
+	}
 	gs.s.bus.Publish("group.device_kicked", map[string]any{"sessionId": gs.id, "deviceId": deviceID, "reason": reason})
+}
+
+// RenewInterval 群控页面开着（同步 WS 连着）或正在编排执行时自动续期的间隔（REQ-006：每 60 秒）。
+var RenewInterval = 60 * time.Second
+
+// keepAlive 群控租约和单机一样默认 30 分钟：页面开着 / 执行中每 60 秒续期；页面关掉不续，租约到期自然释放；
+// 所有租约都没了就结束会话（REQ-006/013）。
+func (gs *gsession) keepAlive() {
+	t := time.NewTicker(RenewInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-gs.stop:
+			return
+		case <-t.C:
+		}
+		gs.mu.Lock()
+		active := gs.wsConns > 0 || gs.running
+		gs.mu.Unlock()
+		if active {
+			gs.renewAll()
+		}
+		if !gs.anyLease() {
+			gs.end()
+			return
+		}
+	}
+}
+
+func (gs *gsession) renewAll() {
+	for _, d := range gs.participants() {
+		_, _ = gs.s.leases.Renew(gs.by, d.leaseID, 0)
+	}
+}
+
+func (gs *gsession) anyLease() bool {
+	for _, d := range gs.participants() {
+		if l, err := gs.s.leases.Get(d.leaseID); err == nil && l.Active() {
+			return true
+		}
+	}
+	return false
+}
+
+// participants 会话里拿到过租约的全部设备（含被踢出的）。
+func (gs *gsession) participants() []*devInfo {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	var out []*devInfo
+	for _, id := range gs.order {
+		if d := gs.devs[id]; d != nil {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func (gs *gsession) isEnded() bool {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	return gs.ended
 }
 
 func (gs *gsession) activeDevices(includeMaster bool) []*devInfo {
@@ -442,6 +514,9 @@ func (s *Service) Execute(p *auth.Principal, id int64, templateID int64, templat
 		if err != nil {
 			return 0, err
 		}
+		if t.Deleted {
+			return 0, errs.NotFound("模板已删除")
+		}
 		steps = t.Steps
 		templateVersion = t.Version
 		if st, err := t.Settings.Normalized(); err == nil {
@@ -487,9 +562,15 @@ func (gs *gsession) runExecution(ctx context.Context, execID int64, steps []Step
 	s := gs.s
 	status := "done"
 	defer func() {
-		// 每台最后一张截图（方便比较差异，REQ-013）
-		for _, d := range gs.activeDevices(true) {
+		// 每台最后一张截图（方便比较差异，REQ-013）：失败 / 被踢出但租约还在的也截，
+		// 会话已结束或租约已释放的不截（设备可能已经是别人的了）
+		for _, d := range gs.participants() {
 			r := StepResult{ExecutionID: execID, StepIndex: -1, DeviceID: d.id, Status: "ok", At: time.Now().UTC()}
+			if l, err := s.leases.Get(d.leaseID); gs.isEnded() || err != nil || !l.Active() {
+				r.Status, r.Message = "skipped", "群控租约已释放，没有截图"
+				s.saveResult(gs.id, r)
+				continue
+			}
 			sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			a, err := gs.screenshot(sctx, d, execID)
 			cancel()
@@ -602,6 +683,11 @@ var curRe = regexp.MustCompile(`cur=(\d+)x(\d+)`)
 
 func (gs *gsession) shell(ctx context.Context, d *devInfo, t *device.Target, cmd string) (string, error) {
 	gs.mu.Lock()
+	if gs.ended {
+		gs.mu.Unlock()
+		return "", errors.New("群控会话已结束")
+	}
+	_, kicked := gs.kicked[d.id]
 	sh := d.shell
 	gs.mu.Unlock()
 	if sh == nil || sh.Closed() {
@@ -611,8 +697,18 @@ func (gs *gsession) shell(ctx context.Context, d *devInfo, t *device.Target, cmd
 			return "", err
 		}
 		gs.mu.Lock()
-		d.shell = sh
+		if gs.ended {
+			gs.mu.Unlock()
+			sh.Close() // 建 shell 期间会话结束了：别泄漏子进程
+			return "", errors.New("群控会话已结束")
+		}
+		if !kicked {
+			d.shell = sh
+		}
 		gs.mu.Unlock()
+		if kicked {
+			defer sh.Close()
+		}
 	}
 	out, code, err := sh.Run(ctx, cmd)
 	if err != nil {
@@ -717,7 +813,7 @@ func isASCII(s string) bool {
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // ServeSync 同步模式 WS（REQ-013）：客户端发 {seq, action:Step}；服务端逐台回 {seq,deviceId,status,message}，最后回 {seq,done:true}。
-func (s *Service) ServeSync(w http.ResponseWriter, r *http.Request, p *auth.Principal, id int64, authErr error) {
+func (s *Service) ServeSync(w http.ResponseWriter, r *http.Request, p *auth.Principal, id int64, ip string, authErr error) {
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
@@ -733,6 +829,15 @@ func (s *Service) ServeSync(w http.ResponseWriter, r *http.Request, p *auth.Prin
 		return
 	}
 	ctx := r.Context()
+	gs.mu.Lock()
+	gs.wsConns++
+	gs.mu.Unlock()
+	defer func() {
+		gs.mu.Lock()
+		gs.wsConns--
+		gs.mu.Unlock()
+	}()
+	gs.renewAll() // 打开页面立即续一次
 	var wmu sync.Mutex
 	send := func(v any) {
 		b, _ := json.Marshal(v)
@@ -777,6 +882,15 @@ func (s *Service) ServeSync(w http.ResponseWriter, r *http.Request, p *auth.Prin
 		}
 		start := time.Now()
 		results := gs.broadcast(ctx, 0, int(msg.Seq), msg.Action, gs.settings, true)
+		okN := 0
+		for _, r := range results {
+			if r.Status == "ok" {
+				okN++
+			}
+		}
+		// 同步模式每个动作都写审计（含 install）（REQ-018）
+		ab, _ := json.Marshal(msg.Action)
+		s.audit.Log(p, ip, "group.sync", gs.master, fmt.Sprintf("sessionId=%d seq=%d action=%s devices=%d", id, msg.Seq, ab, len(results)), fmt.Sprintf("成功 %d / %d", okN, len(results)))
 		for _, r := range results {
 			s.saveResult(id, r)
 			send(map[string]any{"seq": msg.Seq, "deviceId": r.DeviceID, "status": r.Status, "message": r.Message})
