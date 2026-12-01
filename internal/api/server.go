@@ -1,0 +1,349 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"github.com/VcStrong/device-cloud/internal/adb"
+	"github.com/VcStrong/device-cloud/internal/apk"
+	"github.com/VcStrong/device-cloud/internal/audit"
+	"github.com/VcStrong/device-cloud/internal/auth"
+	"github.com/VcStrong/device-cloud/internal/config"
+	"github.com/VcStrong/device-cloud/internal/device"
+	"github.com/VcStrong/device-cloud/internal/devops"
+	"github.com/VcStrong/device-cloud/internal/errs"
+	"github.com/VcStrong/device-cloud/internal/events"
+	"github.com/VcStrong/device-cloud/internal/groupctl"
+	"github.com/VcStrong/device-cloud/internal/lease"
+	"github.com/VcStrong/device-cloud/internal/provider"
+	"github.com/VcStrong/device-cloud/internal/report"
+	"github.com/VcStrong/device-cloud/internal/scheduler"
+	"github.com/VcStrong/device-cloud/internal/store"
+	"github.com/VcStrong/device-cloud/internal/stream"
+)
+
+// Server 汇总所有服务。
+type Server struct {
+	Cfg       *config.Config
+	DB        *store.DB
+	Bus       *events.Bus
+	Auth      *auth.Service
+	Audit     *audit.Service
+	Devices   *device.Service
+	Leases    *lease.Service
+	Hub       *provider.Hub
+	Arts      *report.Artifacts
+	Reports   *report.Builder
+	Stream    *stream.Manager
+	Ops       *devops.Service
+	Apks      *apk.Library
+	Batch     *apk.BatchService
+	Group     *groupctl.Service
+	Scheduler *scheduler.Service
+	ADB       adb.Client
+
+	mux *http.ServeMux
+}
+
+// New 按配置组装全部服务（Hub + 可选内置 Provider 由 cmd/hub 启动）。
+func New(cfg *config.Config, db *store.DB, adbc adb.Client) (*Server, error) {
+	s := &Server{Cfg: cfg, DB: db, Bus: events.NewBus(), ADB: adbc}
+	var err error
+	s.Audit = audit.New(db, cfg.AuditRetention.Duration)
+	if s.Auth, err = auth.New(db, cfg.JWTSecret, cfg.TokenTTL.Duration); err != nil {
+		return nil, err
+	}
+	if cfg.ProviderToken == "" {
+		t, ok := db.Setting("provider_token")
+		if !ok {
+			t = auth.RandomHex(24)
+			_ = db.SetSetting("provider_token", t)
+		}
+		cfg.ProviderToken = t
+	}
+	s.Devices = device.New(db, s.Bus, s.Audit, cfg.MaxDevices)
+	s.Leases = lease.New(db, s.Devices, s.Bus, s.Audit, lease.Config{DefaultTTL: cfg.LeaseTTL.Duration, MaxTTL: cfg.LeaseMaxTTL.Duration, Grace: cfg.LeaseGrace.Duration})
+	s.Hub = provider.NewHub(db, s.Devices, s.Bus, s.Audit, cfg.ProviderToken)
+	s.Arts = report.NewArtifacts(db, cfg.Path("artifacts"), cfg.ArtifactRetention.Duration)
+	s.Reports = report.NewBuilder(db, s.Arts)
+	s.Stream = stream.NewManager(s.Devices, s.Leases, s.Arts, s.Bus, cfg.ScrcpyPath, cfg.MaxLiveStreams, cfg.RecordMax.Duration)
+	s.Ops = devops.New(db, s.Devices, cfg.ShellTimeout.Duration, cfg.Path("tmp"))
+	s.Apks = apk.NewLibrary(db, cfg.Path("apks"), cfg.APKMaxBytes, cfg.APKKeep)
+	s.Batch = apk.NewBatch(db, s.Apks, s.Devices, s.Leases, s.Ops, s.Bus, s.Audit)
+	s.Group = groupctl.New(db, s.Devices, s.Leases, s.Arts, s.Apks, s.Ops, s.Bus, s.Audit)
+	s.Group.Text = s.Stream.InjectText
+	s.Scheduler = scheduler.New(db, s.Devices, s.Leases, s.Apks, s.Arts, s.Reports, s.Bus, s.Audit, scheduler.Config{
+		DataDir: cfg.DataDir, AppiumPath: cfg.AppiumPath, AppiumPorts: cfg.AppiumPorts, Location: cfg.Location(), PublicURL: cfg.PublicURL,
+	})
+	if err := s.Auth.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword); err != nil {
+		return nil, fmt.Errorf("初始化管理员失败：%w", err)
+	}
+	s.routes()
+	return s, nil
+}
+
+// Start 后台循环：租约 / 预约扫描、调度、性能采集、证据 / 审计清理。
+func (s *Server) Start(ctx context.Context) {
+	go s.Leases.Run(ctx)
+	go s.Scheduler.Run(ctx)
+	go s.Ops.RunPerf(ctx)
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			s.Arts.Cleanup()
+			_, _ = s.Audit.Cleanup()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+}
+
+func (s *Server) Handler() http.Handler { return s.recoverMW(s.cors(s.mux)) }
+
+// --- 中间件 ---
+
+type opts struct {
+	public bool
+	admin  bool
+	audit  string // 非空时自动记审计
+}
+
+// Ctx 一次请求。
+type Ctx struct {
+	W      http.ResponseWriter
+	R      *http.Request
+	P      *auth.Principal
+	IP     string
+	Status int // 成功时的 HTTP 状态，默认 200
+	// 审计补充信息
+	DeviceID    int64
+	AuditParams string
+	AuditAction string
+	written     bool
+}
+
+type handler func(c *Ctx) (any, error)
+
+func (s *Server) handle(pattern string, o opts, h handler) {
+	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		c := &Ctx{W: w, R: r, IP: clientIP(r), Status: http.StatusOK}
+		if !o.public {
+			p, err := s.Auth.Authenticate(bearer(r))
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			c.P = p
+			r = r.WithContext(auth.With(r.Context(), p))
+			c.R = r
+			if o.admin && !p.IsAdmin() {
+				// member 调 admin 接口：403 并写审计（REQ-001）
+				action := o.audit
+				if action == "" {
+					action = r.Method + " " + r.URL.Path
+				}
+				s.Audit.Log(p, c.IP, "denied:"+action, 0, r.Method+" "+r.URL.Path, "403 需要管理员权限")
+				writeErr(w, errs.Forbidden("需要管理员权限"))
+				return
+			}
+		}
+		data, err := h(c)
+		action := o.audit
+		if c.AuditAction != "" {
+			action = c.AuditAction
+		}
+		if action != "" {
+			result := "ok"
+			if err != nil {
+				e := errs.As(err)
+				result = fmt.Sprintf("%d %s", e.Code, e.Msg)
+			}
+			s.Audit.Log(c.P, c.IP, action, c.DeviceID, c.AuditParams, result)
+		}
+		if c.written {
+			return
+		}
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeOK(w, c.Status, data)
+	})
+}
+
+func bearer(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if v, ok := strings.CutPrefix(h, "Bearer "); ok {
+		return strings.TrimSpace(v)
+	}
+	if v, ok := strings.CutPrefix(h, "bearer "); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func (s *Server) recoverMW(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				slog.Error("panic", "path", r.URL.Path, "err", v, "stack", string(debug.Stack()))
+				writeErr(w, errs.Internal("服务器内部错误"))
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// cors 方便 Web 本地开发（Vite dev server 另一个端口）。
+func (s *Server) cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if o := r.Header.Get("Origin"); o != "" {
+			w.Header().Set("Access-Control-Allow-Origin", o)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Lease-Id")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// leaseFor 校验 X-Lease-Id（REQ-006）。
+func (s *Server) leaseFor(c *Ctx, deviceID int64) (*lease.Lease, error) {
+	v := c.R.Header.Get("X-Lease-Id")
+	if v == "" {
+		v = c.R.URL.Query().Get("leaseId")
+	}
+	var id int64
+	fmt.Sscan(v, &id)
+	return s.Leases.Validate(c.P, id, deviceID)
+}
+
+// --- 路由 ---
+
+func (s *Server) routes() {
+	s.mux = http.NewServeMux()
+	pub := opts{public: true}
+	user := opts{}
+	admin := opts{admin: true}
+
+	// auth（REQ-001）
+	s.handle("POST /api/v1/auth/login", pub, s.login)
+	s.handle("GET /api/v1/auth/me", user, s.me)
+	s.handle("GET /api/v1/users", admin, s.listUsers)
+	s.handle("POST /api/v1/users", opts{admin: true, audit: "user.create"}, s.createUser)
+	s.handle("GET /api/v1/tokens", admin, s.listTokens)
+	s.handle("POST /api/v1/tokens", opts{admin: true, audit: "token.create"}, s.createToken)
+	s.handle("DELETE /api/v1/tokens/{id}", opts{admin: true, audit: "token.delete"}, s.deleteToken)
+
+	// devices（REQ-002～005、008～011）
+	s.handle("GET /api/v1/devices", user, s.listDevices)
+	s.handle("GET /api/v1/devices/{id}", user, s.getDevice)
+	s.handle("PATCH /api/v1/devices/{id}", opts{audit: "device.update"}, s.patchDevice)
+	s.handle("GET /api/v1/devices/{id}/snapshot", user, s.snapshot)
+	s.handle("POST /api/v1/devices/{id}/screenshot", opts{audit: "device.screenshot"}, s.screenshot)
+	s.handle("POST /api/v1/devices/{id}/recordings", opts{audit: "device.recording"}, s.recording)
+	s.handle("GET /api/v1/devices/{id}/apps", user, s.listApps)
+	s.handle("POST /api/v1/devices/{id}/apps", opts{audit: "app.action"}, s.appAction)
+	s.handle("GET /api/v1/devices/{id}/files", user, s.files)
+	s.handle("POST /api/v1/devices/{id}/files", opts{audit: "file.upload"}, s.uploadFile)
+	s.handle("POST /api/v1/devices/{id}/shell", opts{admin: true, audit: "shell"}, s.shell)
+	s.handle("GET /api/v1/devices/{id}/perf", user, s.perf)
+
+	// groups（REQ-005）
+	s.handle("GET /api/v1/groups", user, s.listGroups)
+	s.handle("POST /api/v1/groups", opts{audit: "devicegroup.create"}, s.createGroup)
+	s.handle("PUT /api/v1/groups/{id}", opts{audit: "devicegroup.rename"}, s.renameGroup)
+	s.handle("DELETE /api/v1/groups/{id}", opts{audit: "devicegroup.delete"}, s.deleteGroup)
+
+	// leases / reservations（REQ-006、007）
+	s.handle("GET /api/v1/leases", user, s.listLeases)
+	s.handle("POST /api/v1/leases", user, s.acquire)
+	s.handle("POST /api/v1/leases/{id}", user, s.renew)
+	s.handle("DELETE /api/v1/leases/{id}", user, s.release)
+	s.handle("GET /api/v1/reservations", user, s.listReservations)
+	s.handle("POST /api/v1/reservations", user, s.reserve)
+	s.handle("DELETE /api/v1/reservations/{id}", user, s.cancelReservation)
+
+	// apks / batch（REQ-012）
+	s.handle("GET /api/v1/apks", user, s.listApks)
+	s.handle("POST /api/v1/apks", opts{audit: "apk.upload"}, s.uploadApk)
+	s.handle("DELETE /api/v1/apks/{id}", opts{audit: "apk.delete"}, s.deleteApk)
+	s.handle("POST /api/v1/batch/install", user, s.batchInstall)
+	s.handle("GET /api/v1/batch/{id}", user, s.getBatch)
+
+	// groupctl / templates（REQ-013、014）
+	s.handle("POST /api/v1/group-sessions", user, s.createGroupSession)
+	s.handle("GET /api/v1/group-sessions/{id}", user, s.getGroupSession)
+	s.handle("DELETE /api/v1/group-sessions/{id}", user, s.endGroupSession)
+	s.handle("POST /api/v1/group-sessions/{id}/execute", user, s.executeGroup)
+	s.handle("GET /api/v1/templates", user, s.listTemplates)
+	s.handle("POST /api/v1/templates", opts{audit: "template.create"}, s.createTemplate)
+	s.handle("GET /api/v1/templates/{id}", user, s.getTemplate)
+	s.handle("PUT /api/v1/templates/{id}", opts{audit: "template.update"}, s.updateTemplate)
+	s.handle("DELETE /api/v1/templates/{id}", opts{audit: "template.delete"}, s.deleteTemplate)
+
+	// jobs / runs / reports（REQ-015～017）
+	s.handle("GET /api/v1/jobs", user, s.listJobs)
+	s.handle("POST /api/v1/jobs", opts{admin: true, audit: "job.create"}, s.createJob)
+	s.handle("GET /api/v1/jobs/{id}", user, s.getJob)
+	s.handle("PUT /api/v1/jobs/{id}", opts{admin: true, audit: "job.update"}, s.updateJob)
+	s.handle("DELETE /api/v1/jobs/{id}", opts{admin: true, audit: "job.delete"}, s.deleteJob)
+	s.handle("POST /api/v1/jobs/{id}/runs", opts{audit: "job.trigger"}, s.triggerJob)
+	s.handle("GET /api/v1/runs", user, s.listRuns)
+	s.handle("GET /api/v1/runs/{id}", user, s.getRun)
+	s.handle("POST /api/v1/runs/{id}/cancel", opts{audit: "run.cancel"}, s.cancelRun)
+	s.handle("GET /api/v1/artifacts/{id}", user, s.artifact)
+	s.handle("POST /api/v1/hooks/ci", opts{audit: "job.trigger"}, s.ciHook)
+
+	// system（REQ-018、019）
+	s.handle("GET /api/v1/audit-logs", admin, s.auditLogs)
+	s.handle("GET /api/v1/health", pub, s.health)
+
+	// WebSocket
+	s.mux.HandleFunc("GET /ws/devices/{id}/video", s.wsVideo)
+	s.mux.HandleFunc("GET /ws/devices/{id}/control", s.wsControl)
+	s.mux.HandleFunc("GET /ws/devices/{id}/logcat", s.wsLogcat)
+	s.mux.HandleFunc("GET /ws/events", s.wsEvents)
+	s.mux.HandleFunc("GET /ws/group-sessions/{id}", s.wsGroup)
+	s.mux.HandleFunc("GET /ws/provider", s.Hub.ServeWS)
+
+	// 未知接口统一 404 包装
+	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, errs.NotFound("接口不存在：%s %s", r.Method, r.URL.Path))
+	})
+	// Web 控制台静态文件（可选，SPA 回退到 index.html）
+	s.mux.HandleFunc("/", s.static)
+}
+
+func (s *Server) static(w http.ResponseWriter, r *http.Request) {
+	dir := s.Cfg.WebDist
+	if dir == "" {
+		writeOK(w, 200, map[string]any{"name": "device-cloud", "api": "/api/v1", "health": "/api/v1/health"})
+		return
+	}
+	p := filepath.Join(dir, filepath.Clean("/"+r.URL.Path))
+	if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		http.ServeFile(w, r, p)
+		return
+	}
+	http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+}
