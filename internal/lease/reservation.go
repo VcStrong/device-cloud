@@ -181,14 +181,19 @@ func (s *Service) tickReservations(now time.Time) {
 	for _, r := range s.queryRes(`status IN ('pending','waiting') AND start_at<=? AND end_at>?`, nowS, nowS) {
 		s.startReservation(r, now)
 	}
-	// 已开始但 15 分钟内没打开：自动取消并释放
-	for _, r := range s.queryRes(`status='active' AND start_at<=?`, store.T(now.Add(-ResNoShow))) {
+	// 预约生成的租约 15 分钟内没打开设备：自动取消并释放。从租约生成（预约人真正拿到设备）时开始算，
+	// 不从预约开始时间算——预约人可能等了前一个占用人很久（REQ-007）。
+	for _, r := range s.queryRes(`status='active'`) {
 		l, err := s.Get(r.LeaseID)
 		if err != nil || !l.Active() {
 			_, _ = s.db.Exec(`UPDATE reservations SET status='done' WHERE id=? AND status='active'`, r.ID)
 			continue
 		}
-		if l.OpenedAt == nil {
+		since := l.CreatedAt
+		if r.StartAt.After(since) {
+			since = r.StartAt // 预约人提前就占着设备：从预约开始算
+		}
+		if l.OpenedAt == nil && !now.Before(since.Add(ResNoShow)) {
 			s.release(l, ReasonNoShow)
 			_, _ = s.db.Exec(`UPDATE reservations SET status='canceled' WHERE id=?`, r.ID)
 			s.audit.Log(nil, "", "reservation.no_show", r.DeviceID, fmt.Sprintf("reservationId=%d user=%s", r.ID, r.Username), "自动取消")

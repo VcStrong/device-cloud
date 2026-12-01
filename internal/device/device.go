@@ -452,11 +452,16 @@ func (s *Service) Apply(providerID int64, r Report) (int64, error) {
 		sets = append(sets, "adb_serial=?")
 		args = append(args, r.AdbSerial)
 	}
-	if r.State != ConnOffline {
+	// 只有 online 才清掉离线计时；离线 / 待授权 / 故障都从离开 online 那一刻起算宽限期（REQ-003）
+	if r.State == ConnOnline {
 		sets = append(sets, "last_seen_at=?", "offline_since=NULL")
 		args = append(args, now)
-	} else if oldConn != ConnOffline {
-		sets = append(sets, "offline_since=?")
+	} else {
+		if r.State != ConnOffline {
+			sets = append(sets, "last_seen_at=?")
+			args = append(args, now)
+		}
+		sets = append(sets, "offline_since=COALESCE(offline_since, ?)")
 		args = append(args, now)
 	}
 	if r.Full {

@@ -335,6 +335,9 @@ func (s *Service) acquireOne(p *auth.Principal, deviceID int64, o AcquireOpts) (
 	if !o.ExpiresAt.IsZero() {
 		exp = o.ExpiresAt
 	}
+	if o.ReservationID == 0 {
+		exp = s.capByReservation(deviceID, p, exp)
+	}
 	res, err := s.db.Exec(`INSERT INTO leases(device_id,holder_type,holder_id,holder_name,purpose,ref_id,reservation_id,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)`,
 		deviceID, typ, hid, p.HolderName(), o.Purpose, o.RefID, o.ReservationID, store.T(now), store.T(exp))
 	if err != nil {
@@ -372,6 +375,10 @@ func (s *Service) Renew(p *auth.Principal, id int64, ttl time.Duration) (*Lease,
 	if exp.Before(l.ExpiresAt) {
 		exp = l.ExpiresAt
 	}
+	if l.ReservationID == 0 {
+		// 续期不能越过别人下一个预约的开始时间（REQ-007）；原到期时间已越过的也截回来
+		exp = s.capByReservation(l.DeviceID, p, exp)
+	}
 	if _, err := s.db.Exec(`UPDATE leases SET expires_at=? WHERE id=? AND released_at IS NULL`, store.T(exp), id); err != nil {
 		return nil, err
 	}
@@ -379,6 +386,29 @@ func (s *Service) Renew(p *auth.Principal, id int64, ttl time.Duration) (*Lease,
 	s.dev.Refresh(l.DeviceID)
 	s.bus.Publish("lease.renewed", l)
 	return l, nil
+}
+
+// capByReservation 到期时间截到别人下一个预约的开始时间。
+func (s *Service) capByReservation(deviceID int64, p *auth.Principal, exp time.Time) time.Time {
+	now := s.now()
+	for _, r := range s.queryRes(`device_id=? AND status IN ('pending','waiting') AND start_at<? AND end_at>?`, deviceID, store.T(exp), store.T(now)) {
+		if p != nil && p.Type == "user" && r.UserID == p.ID {
+			continue
+		}
+		if r.StartAt.Before(exp) {
+			exp = r.StartAt
+		}
+	}
+	return exp
+}
+
+// ReleaseOrphans 进程重启：任务 / 群控 / 批量的租约没有主人了，全部释放（REQ-003）。
+func (s *Service) ReleaseOrphans(reason string) int {
+	list := s.queryLeases(`released_at IS NULL AND purpose IN ('job','group','batch')`)
+	for _, l := range list {
+		s.release(l, reason)
+	}
+	return len(list)
 }
 
 // Release 主动释放；非本人只有 admin 能强制释放并写审计（REQ-006）。
@@ -443,8 +473,10 @@ func (s *Service) release(l *Lease, reason string) {
 	s.mu.Lock()
 	hooks := append([]ReleaseHook(nil), s.hooks...)
 	s.mu.Unlock()
+	// 回调异步执行：关 WS（关闭握手）、停任务进程、踢出群控都可能耗时，不能拖住过期扫描（REQ-006 5 秒内关通道）
 	for _, h := range hooks {
-		h(l, reason)
+		lc := *l
+		go h(&lc, reason)
 	}
 	if reason != ReasonOffline && s.AfterRelease != nil {
 		go s.AfterRelease(l.DeviceID)
