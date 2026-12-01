@@ -89,9 +89,9 @@ func TestAgentHeartbeatRecover(t *testing.T) {
 	defer cancel()
 	go NewAgent(p.fake, "local", p.url, tok).Run(ctx)
 	waitUntil(t, "上线", func() bool { return p.status(t) == "idle" })
-	p.fake.FailShell = "echo ok"
+	p.fake.SetFailShell("echo ok")
 	waitUntil(t, "心跳失败判离线", func() bool { return p.status(t) == "offline" })
-	p.fake.FailShell = ""
+	p.fake.SetFailShell("")
 	waitUntil(t, "恢复后回到空闲", func() bool { return p.status(t) == "idle" })
 }
 
