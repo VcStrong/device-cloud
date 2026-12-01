@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +36,14 @@ type Hub struct {
 
 	mu     sync.Mutex
 	conns  map[int64]*pconn
-	locals map[string]adb.Client
+	locals map[string]localProvider
+}
+
+// localProvider 内置 Provider：用每次进程启动随机生成的专用 token 认证，
+// 远程 Provider 就算同名也拿不到本机 adb（REQ-019）。
+type localProvider struct {
+	client adb.Client
+	token  string
 }
 
 type ProviderInfo struct {
@@ -48,27 +57,47 @@ type ProviderInfo struct {
 }
 
 func NewHub(db *store.DB, dev *device.Service, bus *events.Bus, au *audit.Service, token string) *Hub {
-	return &Hub{db: db, dev: dev, bus: bus, audit: au, token: token, conns: map[int64]*pconn{}, locals: map[string]adb.Client{}}
+	return &Hub{db: db, dev: dev, bus: bus, audit: au, token: token, conns: map[int64]*pconn{}, locals: map[string]localProvider{}}
 }
 
-// RegisterLocal 内置 Provider：同进程，设备操作直接走本机 adb。
-func (h *Hub) RegisterLocal(name string, c adb.Client) {
+// RegisterLocal 内置 Provider：同进程，设备操作直接走本机 adb。返回内置 Provider 连接 Hub 用的专用 token。
+func (h *Hub) RegisterLocal(name string, c adb.Client) string {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	tok := "local_" + hex.EncodeToString(b)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.locals[name] = c
+	h.locals[name] = localProvider{client: c, token: tok}
+	return tok
 }
 
-func (h *Hub) checkToken(r *http.Request) bool {
+func presented(r *http.Request) string {
 	t := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if t == "" {
 		t = r.URL.Query().Get("token")
 	}
-	return h.token != "" && subtle.ConstantTimeCompare([]byte(t), []byte(h.token)) == 1
+	return t
+}
+
+func eq(a, b string) bool { return b != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
+// checkToken 返回 (通过, 是否内置 Provider 专用 token)。
+func (h *Hub) checkToken(r *http.Request) (bool, bool) {
+	t := presented(r)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, l := range h.locals {
+		if eq(t, l.token) {
+			return true, true
+		}
+	}
+	return eq(t, h.token), false
 }
 
 // ServeWS 处理 /ws/provider。
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
-	if !h.checkToken(r) {
+	authOK, isLocal := h.checkToken(r)
+	if !authOK {
 		http.Error(w, `{"code":40101,"message":"Provider Token 无效"}`, http.StatusUnauthorized)
 		return
 	}
@@ -99,10 +128,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		old.c.Close(websocket.StatusGoingAway, "replaced")
 	}
 	h.conns[pid] = pc
-	local := h.locals[hello.Name]
+	lp, named := h.locals[hello.Name]
 	h.mu.Unlock()
-	if local != nil {
-		h.dev.SetClient(pid, local)
+	if isLocal && named && eq(presented(r), lp.token) {
+		h.dev.SetClient(pid, lp.client)
 	} else {
 		h.dev.SetClient(pid, &remoteClient{pc: pc})
 	}

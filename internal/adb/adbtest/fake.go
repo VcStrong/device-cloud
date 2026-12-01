@@ -39,10 +39,13 @@ type Fake struct {
 	FailShell string
 	Files     map[string][]byte
 	shellLog  string
+	brk       chan struct{}
+	// StartServerCalls adb start-server 被调用的次数
+	StartServerCalls int
 }
 
 func New() *Fake {
-	return &Fake{devs: map[string]*Dev{}, ch: make(chan []adb.Entry, 16), Files: map[string][]byte{}}
+	return &Fake{devs: map[string]*Dev{}, ch: make(chan []adb.Entry, 16), Files: map[string][]byte{}, brk: make(chan struct{}, 1)}
 }
 
 func (d *Dev) id() string {
@@ -133,7 +136,22 @@ func (f *Fake) dev(serial string) (*Dev, error) {
 func (f *Fake) Version(ctx context.Context) (string, error) {
 	return "Android Debug Bridge version fake", nil
 }
-func (f *Fake) StartServer(ctx context.Context) error { return nil }
+func (f *Fake) StartServer(ctx context.Context) error {
+	f.mu.Lock()
+	f.StartServerCalls++
+	f.mu.Unlock()
+	return nil
+}
+
+// KillServer 模拟 adb server 挂掉：当前 track-devices 流断开。
+func (f *Fake) KillServer() { f.brk <- struct{}{} }
+
+// ServerStarts start-server 调用次数。
+func (f *Fake) ServerStarts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.StartServerCalls
+}
 
 func (f *Fake) TrackDevices(ctx context.Context) (<-chan []adb.Entry, error) {
 	out := make(chan []adb.Entry, 16)
@@ -146,6 +164,8 @@ func (f *Fake) TrackDevices(ctx context.Context) (<-chan []adb.Entry, error) {
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-f.brk:
 				return
 			case e := <-f.ch:
 				out <- e

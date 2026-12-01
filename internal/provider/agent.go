@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -29,6 +30,7 @@ type devState struct {
 	report     device.Report
 	transports map[string]string // adbSerial → adb state
 	failures   int
+	hbDown     bool // 心跳失败判的离线（adb 仍报 device），恢复后自动回 online
 	nextCheck  time.Time
 	nextPower  time.Time
 }
@@ -50,12 +52,14 @@ type Agent struct {
 	running    map[string]bool
 	conn       *websocket.Conn
 	connMu     sync.Mutex
+	out        chan Msg    // 设备状态消息按发生顺序发送（单个写协程）
+	resync     atomic.Bool // 队列满丢过消息：下次补一份全量
 	ProviderID int64
 }
 
 func NewAgent(c adb.Client, name, hubURL, token string) *Agent {
 	return &Agent{ADB: c, Name: name, HubURL: hubURL, Token: token, Version: Version,
-		devs: map[string]*devState{}, byAdb: map[string]string{}, pending: map[string]bool{}, running: map[string]bool{}}
+		out: make(chan Msg, 2048), devs: map[string]*devState{}, byAdb: map[string]string{}, pending: map[string]bool{}, running: map[string]bool{}}
 }
 
 // Run 运行到 ctx 结束。
@@ -169,10 +173,11 @@ func (a *Agent) addTransportLocked(adbSerial, identity, adbState string, r devic
 	d.report.AdbSerial = preferredTransport(d.transports)
 	d.report.State = stateOf(d.transports, d.report.State)
 	d.failures = 0
+	d.hbDown = false
 	d.nextCheck = time.Now().Add(a.checkInterval(identity))
 	d.nextPower = time.Now().Add(a.powerInterval(identity))
 	rep := d.report
-	go a.send(Msg{Type: "device", Device: &rep})
+	a.enqueue(Msg{Type: "device", Device: &rep})
 }
 
 func (a *Agent) afterTransportChangeLocked(identity string) {
@@ -183,14 +188,14 @@ func (a *Agent) afterTransportChangeLocked(identity string) {
 	if len(d.transports) == 0 {
 		rep := device.Report{Serial: identity, State: device.ConnOffline}
 		delete(a.devs, identity)
-		go a.send(Msg{Type: "device", Device: &rep})
+		a.enqueue(Msg{Type: "device", Device: &rep})
 		return
 	}
 	// 还有别的 transport（USB ↔ Wi-Fi 切换）：身份不变，只换 adbSerial（REQ-002）
 	d.report.AdbSerial = preferredTransport(d.transports)
 	d.report.State = stateOf(d.transports, d.report.State)
 	rep := d.report
-	go a.send(Msg{Type: "device", Device: &rep})
+	a.enqueue(Msg{Type: "device", Device: &rep})
 }
 
 func stateOf(tr map[string]string, cur string) string {
@@ -258,19 +263,29 @@ func (a *Agent) healthLoop(ctx context.Context) {
 			id, serial string
 			check      bool
 			power      bool
+			recover    string // "" | "heartbeat" | "fault"
 		}
 		var jobs []job
 		a.mu.Lock()
 		for id, d := range a.devs {
-			if d.report.State != device.ConnOnline || d.report.AdbSerial == "" {
+			if d.report.AdbSerial == "" || !hasDeviceTransport(d.transports) {
 				continue
 			}
 			j := job{id: id, serial: d.report.AdbSerial}
+			switch {
+			case d.report.State == device.ConnOnline:
+			case d.report.State == device.ConnFault:
+				j.recover = "fault" // 采集失败：定期重试，成功就恢复（REQ-002）
+			case d.report.State == device.ConnOffline && d.hbDown:
+				j.recover = "heartbeat" // 心跳失败判离线：adb 还报 device，继续探测（REQ-003）
+			default:
+				continue
+			}
 			if now.After(d.nextCheck) {
 				j.check = true
 				d.nextCheck = now.Add(a.checkInterval(id))
 			}
-			if now.After(d.nextPower) {
+			if j.recover == "" && now.After(d.nextPower) {
 				j.power = true
 				d.nextPower = now.Add(a.powerInterval(id))
 			}
@@ -280,16 +295,72 @@ func (a *Agent) healthLoop(ctx context.Context) {
 		}
 		a.mu.Unlock()
 		for _, j := range jobs {
-			go a.checkDevice(ctx, j.id, j.serial, j.check, j.power)
+			switch j.recover {
+			case "fault":
+				go a.retryFault(ctx, j.id, j.serial)
+			case "heartbeat":
+				go a.probe(ctx, j.id, j.serial)
+			default:
+				go a.checkDevice(ctx, j.id, j.serial, j.check, j.power)
+			}
 		}
 	}
+}
+
+func hasDeviceTransport(tr map[string]string) bool {
+	for _, st := range tr {
+		if st == "device" {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) retryFault(ctx context.Context, id, serial string) {
+	r, err := CollectFull(ctx, a.ADB, serial)
+	if err != nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.devs[id]
+	if d == nil || d.report.State != device.ConnFault {
+		return
+	}
+	r.Serial = id
+	d.report = r
+	d.report.AdbSerial = preferredTransport(d.transports)
+	d.report.State = device.ConnOnline
+	d.failures = 0
+	rep := d.report
+	a.enqueue(Msg{Type: "device", Device: &rep})
+}
+
+func (a *Agent) probe(ctx context.Context, id, serial string) {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	out, _, err := a.ADB.Shell(cctx, serial, "echo ok")
+	cancel()
+	if err != nil || !strings.Contains(out, "ok") {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.devs[id]
+	if d == nil || !d.hbDown {
+		return
+	}
+	d.hbDown = false
+	d.failures = 0
+	d.report.State = device.ConnOnline
+	rep := d.report
+	a.enqueue(Msg{Type: "device", Device: &rep})
 }
 
 func (a *Agent) checkDevice(ctx context.Context, id, serial string, check, power bool) {
 	if power {
 		b, ch, net, err := CollectPower(ctx, a.ADB, serial)
 		a.mu.Lock()
-		if d := a.devs[id]; d != nil {
+		if d := a.devs[id]; d != nil && d.report.State == device.ConnOnline {
 			if err != nil {
 				d.failures++
 			} else {
@@ -298,7 +369,7 @@ func (a *Agent) checkDevice(ctx context.Context, id, serial string, check, power
 				rep := d.report
 				rep.Full = false
 				rep.HasPower = true
-				go a.send(Msg{Type: "device", Device: &rep})
+				a.enqueue(Msg{Type: "device", Device: &rep})
 			}
 		}
 		a.mu.Unlock()
@@ -342,7 +413,7 @@ func (a *Agent) checkDevice(ctx context.Context, id, serial string, check, power
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		d = a.devs[id]
-		if d == nil {
+		if d == nil || d.report.State != device.ConnOnline {
 			return
 		}
 		if err == nil && strings.Contains(out, "ok") {
@@ -350,8 +421,18 @@ func (a *Agent) checkDevice(ctx context.Context, id, serial string, check, power
 			return
 		}
 		d.report.State = device.ConnOffline
+		d.hbDown = true
 		rep := d.report
-		go a.send(Msg{Type: "device", Device: &rep})
+		a.enqueue(Msg{Type: "device", Device: &rep})
+	}
+}
+
+// enqueue 按状态变化的先后顺序排队（调用方持有 a.mu），不阻塞；满了丢弃并标记重新全量同步。
+func (a *Agent) enqueue(m Msg) {
+	select {
+	case a.out <- m:
+	default:
+		a.resync.Store(true)
 	}
 }
 
@@ -414,9 +495,37 @@ func (a *Agent) session(ctx context.Context) error {
 		a.conn = nil
 		a.connMu.Unlock()
 	}()
+	// 连接前积压的增量消息丢掉，以全量为准；之后单个写协程按顺序发
+drain:
+	for {
+		select {
+		case <-a.out:
+		default:
+			break drain
+		}
+	}
+	a.resync.Store(false)
 	if err := a.sendErr(Msg{Type: "devices", Devices: a.Snapshot()}); err != nil {
 		return err
 	}
+	wctx, wcancel := context.WithCancel(ctx)
+	defer wcancel()
+	go func() {
+		for {
+			select {
+			case <-wctx.Done():
+				return
+			case m := <-a.out:
+				if a.sendErr(m) != nil {
+					c.CloseNow()
+					return
+				}
+				if a.resync.Swap(false) {
+					_ = a.sendErr(Msg{Type: "devices", Devices: a.Snapshot()})
+				}
+			}
+		}
+	}()
 	slog.Info("Provider 已注册到 Hub", "providerId", a.ProviderID, "devices", len(a.Snapshot()))
 
 	hctx, hcancel := context.WithCancel(ctx)

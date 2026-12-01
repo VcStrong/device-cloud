@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -262,13 +263,15 @@ func ParseDevices(s string) []Entry {
 }
 
 // ShellSession 常驻 adb shell：群控等需要低延迟连续执行 input 命令时用，免去每次起进程。
+// Run 串行执行（runMu）；Close 不拿 runMu，随时能杀掉进程，让卡住的 Run 立刻返回。
 type ShellSession struct {
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	out    *bufio.Reader
-	seq    int
-	closed bool
+	runMu     sync.Mutex
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	out       *bufio.Reader
+	seq       int
+	closed    atomic.Bool
+	closeOnce sync.Once
 }
 
 func StartShell(ctx context.Context, c Client, serial string) (*ShellSession, error) {
@@ -290,15 +293,15 @@ func StartShell(ctx context.Context, c Client, serial string) (*ShellSession, er
 
 // Run 执行一条命令并等待结束，返回输出和退出码。
 func (s *ShellSession) Run(ctx context.Context, command string) (string, int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	if s.closed.Load() {
 		return "", -1, errors.New("shell closed")
 	}
 	s.seq++
 	marker := fmt.Sprintf("__DC_DONE_%d__", s.seq)
 	if _, err := fmt.Fprintf(s.stdin, "%s ; echo %s $?\n", command, marker); err != nil {
-		s.closeLocked()
+		s.Close()
 		return "", -1, err
 	}
 	type res struct {
@@ -327,38 +330,28 @@ func (s *ShellSession) Run(ctx context.Context, command string) (string, int, er
 	select {
 	case r := <-done:
 		if r.err != nil {
-			s.closeLocked()
+			s.Close()
 		}
 		return r.out, r.code, r.err
 	case <-ctx.Done():
 		// 超时后输出流状态不可知，直接关掉，下次重建。
-		s.closeLocked()
+		s.Close()
 		return "", -1, ctx.Err()
 	}
 }
 
-func (s *ShellSession) Closed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed
-}
+func (s *ShellSession) Closed() bool { return s.closed.Load() }
 
+// Close 杀掉 shell 进程；可以在 Run 进行中调用。
 func (s *ShellSession) Close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closeLocked()
-}
-
-func (s *ShellSession) closeLocked() {
-	if s.closed {
-		return
-	}
-	s.closed = true
-	_ = s.stdin.Close()
-	if s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-	}
-	go s.cmd.Wait() //nolint:errcheck
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		_ = s.stdin.Close()
+		if s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+		go s.cmd.Wait() //nolint:errcheck
+	})
 }
 
 // WaitTimeout 便捷：带超时的 context。
