@@ -130,6 +130,7 @@ func (l *Library) Upload(r io.Reader) (*Apk, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if a, err := scanApk(l.db.QueryRow(`SELECT `+apkCols+` FROM apks WHERE sha256=?`, sum)); err == nil {
+		l.Touch(a.ID) // 复用也算「最近用过」
 		if _, err := os.Stat(a.Path); err == nil {
 			a.Reused = true
 			return a, nil
@@ -147,14 +148,20 @@ func (l *Library) Upload(r io.Reader) (*Apk, error) {
 	if err := os.Rename(tmp.Name(), dst); err != nil {
 		return nil, err
 	}
-	res, err := l.db.Exec(`INSERT INTO apks(sha256,package,version_name,version_code,label,size,path,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-		sum, info.Package, info.VersionName, info.VersionCode, info.Label, n, dst, store.Now())
+	now := store.Now()
+	res, err := l.db.Exec(`INSERT INTO apks(sha256,package,version_name,version_code,label,size,path,created_at,touched_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+		sum, info.Package, info.VersionName, info.VersionCode, info.Label, n, dst, now, now)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
 	l.pruneLocked(id)
 	return l.Get(id)
+}
+
+// Touch 记一次使用（上传复用、批量安装、任务装包），清理时按它排新旧。
+func (l *Library) Touch(id int64) {
+	_, _ = l.db.Exec(`UPDATE apks SET touched_at=? WHERE id=?`, store.Now(), id)
 }
 
 // Download 从 URL 下载 APK 存进库（CI 用，REQ-016）。
@@ -218,7 +225,7 @@ func (l *Library) pruneLocked(keepID int64) {
 	if total <= l.keep {
 		return
 	}
-	rows, err := l.db.Query(`SELECT id,path FROM apks ORDER BY id ASC`)
+	rows, err := l.db.Query(`SELECT id,path FROM apks ORDER BY COALESCE(touched_at, created_at) ASC, id ASC`)
 	if err != nil {
 		return
 	}

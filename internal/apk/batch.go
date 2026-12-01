@@ -78,6 +78,7 @@ func (b *BatchService) Install(p *auth.Principal, deviceIDs []int64, apkID int64
 	if err != nil {
 		return 0, err
 	}
+	b.lib.Touch(apkID)
 	now := store.Now()
 	res, err := b.db.Exec(`INSERT INTO batch_ops(type,apk_id,status,created_by,created_at) VALUES('install',?,'running',?,?)`, apkID, p.HolderName(), now)
 	if err != nil {

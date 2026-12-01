@@ -376,8 +376,14 @@ func (s *Service) Renew(p *auth.Principal, id int64, ttl time.Duration) (*Lease,
 		exp = l.ExpiresAt
 	}
 	if l.ReservationID == 0 {
-		// 续期不能越过别人下一个预约的开始时间（REQ-007）；原到期时间已越过的也截回来
-		exp = s.capByReservation(l.DeviceID, p, exp)
+		// 续期延长的部分不能越过别人下一个预约的开始时间（REQ-007）；但不会比原到期时间更早——
+		// 原租约本来就越过预约的，到预约开始时按「通知双方、到期后不再续期、转给预约人」处理
+		if capped := s.capByReservation(l.DeviceID, p, exp); capped.Before(exp) {
+			exp = capped
+			if exp.Before(l.ExpiresAt) {
+				exp = l.ExpiresAt
+			}
+		}
 	}
 	if _, err := s.db.Exec(`UPDATE leases SET expires_at=? WHERE id=? AND released_at IS NULL`, store.T(exp), id); err != nil {
 		return nil, err
