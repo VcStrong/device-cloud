@@ -10,6 +10,7 @@ import (
 
 	"github.com/VcStrong/device-cloud/internal/device"
 	"github.com/VcStrong/device-cloud/internal/errs"
+	"github.com/VcStrong/device-cloud/internal/netguard"
 	"github.com/VcStrong/device-cloud/internal/store"
 )
 
@@ -124,7 +125,7 @@ func (s *Service) Trigger(o TriggerOpts) (int64, error) {
 		}
 		runID, _ = res.LastInsertId()
 		for i, pin := range pins {
-			if _, err := tx.Exec(`INSERT INTO run_items(run_id,slot,pinned_device_id,attempt,status) VALUES(?,?,?,1,?)`, runID, i, pin, ItemQueued); err != nil {
+			if _, err := tx.Exec(`INSERT INTO run_items(run_id,slot,pinned_device_id,attempt,status,queued_at) VALUES(?,?,?,1,?,?)`, runID, i, pin, ItemQueued, now); err != nil {
 				return err
 			}
 		}
@@ -155,7 +156,7 @@ func (s *Service) Trigger(o TriggerOpts) (int64, error) {
 func (s *Service) downloadApk(runID int64, url string) {
 	a, err := s.lib.Download(context.Background(), url)
 	if err != nil {
-		reason := err.Error()
+		reason := netguard.Describe(err) // 不回显内部网络错误细节（SSRF 探测）
 		if e := errs.As(err); e.Code != errs.CodeInternal {
 			reason = e.Msg
 		}

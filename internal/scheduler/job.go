@@ -312,3 +312,15 @@ func (s *Service) loadCron() {
 		s.schedule(x.id, x.spec)
 	}
 }
+
+// RunCronNow 测试用：立即执行某任务的 cron 回调（等价于到点触发）。
+func (s *Service) RunCronNow(jobID int64) bool {
+	s.mu.Lock()
+	id, ok := s.cronIDs[jobID]
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	s.cron.Entry(id).Job.Run()
+	return true
+}

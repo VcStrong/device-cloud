@@ -87,8 +87,8 @@ func main() {
 	if cfg.EmbeddedProvider {
 		port := ln.Addr().(*net.TCPAddr).Port
 		url := fmt.Sprintf("%s://127.0.0.1:%d/ws/provider", scheme, port)
-		srv.Hub.RegisterLocal(cfg.ProviderName, adbc)
-		agent := provider.NewAgent(adbc, cfg.ProviderName, url, cfg.ProviderToken)
+		localToken := srv.Hub.RegisterLocal(cfg.ProviderName, adbc)
+		agent := provider.NewAgent(adbc, cfg.ProviderName, url, localToken)
 		if scheme == "wss" {
 			agent.HTTPClient = &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} //nolint:gosec // 本机回环
 		}
@@ -100,6 +100,7 @@ func main() {
 
 	<-ctx.Done()
 	slog.Info("正在停止…")
+	srv.Shutdown(15 * time.Second)
 	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = hs.Shutdown(sctx)

@@ -83,6 +83,11 @@ func (s *Server) triggerJob(c *Ctx) (any, error) {
 
 // ciHook CI 触发（API Token 鉴权，REQ-016）。
 func (s *Server) ciHook(c *Ctx) (any, error) {
+	// CI 用 API Token 调；登录用户只有 admin 能调（member 的 JWT 不行）
+	if c.P.Type != "token" && !c.P.IsAdmin() {
+		c.AuditAction = "denied:job.trigger"
+		return nil, errs.Forbidden("CI 触发需要 API Token")
+	}
 	var in struct {
 		JobKey      string            `json:"jobKey"`
 		ApkURL      string            `json:"apkUrl"`

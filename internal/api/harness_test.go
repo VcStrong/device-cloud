@@ -76,6 +76,9 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	srv.Scheduler.CallbackBackoff = 50 * time.Millisecond
+	// 测试里的回调 / 下载服务器在 127.0.0.1；生产配置的 SSRF 防护单独测（TestCIHookSSRF）
+	srv.Scheduler.HTTPClient = &http.Client{Timeout: 5 * time.Second}
+	srv.Apks.HTTPClient = &http.Client{Timeout: 5 * time.Second}
 	ctx, cancel := context.WithCancel(context.Background())
 	srv.Start(ctx)
 	ts := httptest.NewServer(srv.Handler())
@@ -104,8 +107,8 @@ func newEnv(t *testing.T) *env {
 
 func (e *env) startAgent() {
 	ctx, cancel := context.WithCancel(context.Background())
-	e.srv.Hub.RegisterLocal(e.cfg.ProviderName, e.fake)
-	a := provider.NewAgent(e.fake, e.cfg.ProviderName, "ws"+strings.TrimPrefix(e.ts.URL, "http")+"/ws/provider", e.cfg.ProviderToken)
+	tok := e.srv.Hub.RegisterLocal(e.cfg.ProviderName, e.fake)
+	a := provider.NewAgent(e.fake, e.cfg.ProviderName, "ws"+strings.TrimPrefix(e.ts.URL, "http")+"/ws/provider", tok)
 	go a.Run(ctx)
 	e.agent = cancel
 }

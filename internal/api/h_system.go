@@ -58,6 +58,9 @@ func (s *Server) health(c *Ctx) (any, error) {
 	}, nil
 }
 
+// WSAuthRecheck 已建立的 WS 复查登录态的间隔。
+var WSAuthRecheck = 30 * time.Second
+
 // --- WebSocket：token 走 ?token=（浏览器 WS 不能带 Header）---
 
 func (s *Server) wsAuth(r *http.Request) (*auth.Principal, error) {
@@ -85,7 +88,39 @@ func (s *Server) wsDevice(r *http.Request) (int64, stream.AuthResult) {
 	if _, err := s.Devices.Target(id); err != nil {
 		return id, stream.AuthResult{Principal: p, Lease: l, Err: err}
 	}
-	return id, stream.AuthResult{Principal: p, Lease: l}
+	return id, stream.AuthResult{Principal: p, Lease: l, Recheck: s.recheck(r)}
+}
+
+// recheck 返回一个复查函数：Token 被删除、JWT 过期、用户被删后返回 401 错误。
+func (s *Server) recheck(r *http.Request) func() error {
+	t := r.URL.Query().Get("token")
+	if t == "" {
+		t = bearer(r)
+	}
+	return func() error {
+		_, err := s.Auth.Authenticate(t)
+		return err
+	}
+}
+
+// watchAuth 已建立的 WS 每 30 秒复查一次登录态，失效以 4401 关闭（REQ-001）。
+func (s *Server) watchAuth(ctx context.Context, c *websocket.Conn, r *http.Request) {
+	check := s.recheck(r)
+	go func() {
+		t := time.NewTicker(WSAuthRecheck)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := check(); err != nil {
+					wsCloseErr(c, err)
+					return
+				}
+			}
+		}
+	}()
 }
 
 func (s *Server) wsVideo(w http.ResponseWriter, r *http.Request) {
@@ -130,8 +165,11 @@ func (s *Server) wsLogcat(w http.ResponseWriter, r *http.Request) {
 		wsCloseErr(c, errs.BadRequest("设备 ID 不合法"))
 		return
 	}
+	lctx, lcancel := context.WithCancel(r.Context())
+	defer lcancel()
+	s.watchAuth(lctx, c, r)
 	q := r.URL.Query()
-	if err := s.Ops.ServeLogcat(r.Context(), c, id, devops.LogFilter{Level: q.Get("level"), Q: q.Get("q")}); err != nil {
+	if err := s.Ops.ServeLogcat(lctx, c, id, devops.LogFilter{Level: q.Get("level"), Q: q.Get("q")}); err != nil {
 		wsCloseErr(c, err)
 		return
 	}
@@ -151,6 +189,7 @@ func (s *Server) wsEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := c.CloseRead(r.Context())
+	s.watchAuth(ctx, c, r)
 	ch, cancel := s.Bus.Subscribe()
 	defer cancel()
 	write := func(v any) error {
@@ -193,5 +232,5 @@ func (s *Server) wsGroup(w http.ResponseWriter, r *http.Request) {
 	if err == nil && perr != nil {
 		err = errs.BadRequest("会话 ID 不合法")
 	}
-	s.Group.ServeSync(w, r, p, id, err)
+	s.Group.ServeSync(w, r, p, id, clientIP(r, s.trusted), err)
 }

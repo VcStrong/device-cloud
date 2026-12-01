@@ -202,7 +202,15 @@ func TestReservations(t *testing.T) {
 	t.Run("开始后 15 分钟没打开设备：自动取消并释放", func(t *testing.T) {
 		var resID int64
 		_ = e.srv.DB.QueryRow(`SELECT id FROM reservations WHERE status='active'`).Scan(&resID)
+		// 只把预约开始时间往前拨不应触发（要从租约生成时算）
 		_, _ = e.srv.DB.Exec(`UPDATE reservations SET start_at='2000-01-01T00:00:00.000Z' WHERE id=?`, resID)
+		time.Sleep(1500 * time.Millisecond)
+		var st string
+		_ = e.srv.DB.QueryRow(`SELECT status FROM reservations WHERE id=?`, resID).Scan(&st)
+		if st != "active" {
+			t.Fatal("等前一个占用人超过 15 分钟后刚拿到租约，不应被当成没打开：", st)
+		}
+		_, _ = e.srv.DB.Exec(`UPDATE leases SET created_at='2000-01-01T00:00:00.000Z' WHERE reservation_id=?`, resID)
 		e.waitFor("自动取消", func() bool {
 			var st string
 			_ = e.srv.DB.QueryRow(`SELECT status FROM reservations WHERE id=?`, resID).Scan(&st)

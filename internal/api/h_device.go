@@ -115,14 +115,15 @@ func (s *Server) recording(c *Ctx) (any, error) {
 		return nil, err
 	}
 	c.AuditParams = "action=" + in.Action
-	if _, err := s.leaseFor(c, id); err != nil {
+	l, err := s.leaseFor(c, id)
+	if err != nil {
 		return nil, err
 	}
 	switch in.Action {
 	case "start":
-		return s.Stream.StartRecording(id)
+		return s.Stream.StartRecording(id, l.ID)
 	case "stop":
-		return s.Stream.StopRecording(id)
+		return s.Stream.StopRecording(id, l.ID)
 	}
 	return nil, errs.BadRequest("action 只能是 start 或 stop")
 }

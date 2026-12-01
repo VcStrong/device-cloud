@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/VcStrong/device-cloud/internal/events"
 	"github.com/VcStrong/device-cloud/internal/groupctl"
 	"github.com/VcStrong/device-cloud/internal/lease"
+	"github.com/VcStrong/device-cloud/internal/netguard"
 	"github.com/VcStrong/device-cloud/internal/provider"
 	"github.com/VcStrong/device-cloud/internal/report"
 	"github.com/VcStrong/device-cloud/internal/scheduler"
@@ -49,12 +51,13 @@ type Server struct {
 	Scheduler *scheduler.Service
 	ADB       adb.Client
 
-	mux *http.ServeMux
+	mux     *http.ServeMux
+	trusted []*net.IPNet
 }
 
 // New 按配置组装全部服务（Hub + 可选内置 Provider 由 cmd/hub 启动）。
 func New(cfg *config.Config, db *store.DB, adbc adb.Client) (*Server, error) {
-	s := &Server{Cfg: cfg, DB: db, Bus: events.NewBus(), ADB: adbc}
+	s := &Server{Cfg: cfg, DB: db, Bus: events.NewBus(), ADB: adbc, trusted: ParseCIDRs(cfg.TrustedProxies)}
 	var err error
 	s.Audit = audit.New(db, cfg.AuditRetention.Duration)
 	if s.Auth, err = auth.New(db, cfg.JWTSecret, cfg.TokenTTL.Duration); err != nil {
@@ -76,11 +79,14 @@ func New(cfg *config.Config, db *store.DB, adbc adb.Client) (*Server, error) {
 	s.Stream = stream.NewManager(s.Devices, s.Leases, s.Arts, s.Bus, cfg.ScrcpyPath, cfg.MaxLiveStreams, cfg.RecordMax.Duration)
 	s.Ops = devops.New(db, s.Devices, cfg.ShellTimeout.Duration, cfg.Path("tmp"))
 	s.Apks = apk.NewLibrary(db, cfg.Path("apks"), cfg.APKMaxBytes, cfg.APKKeep)
+	s.Apks.HTTPClient = netguard.Client(cfg.OutboundAllowPrivate, 20*time.Minute)
 	s.Batch = apk.NewBatch(db, s.Apks, s.Devices, s.Leases, s.Ops, s.Bus, s.Audit)
 	s.Group = groupctl.New(db, s.Devices, s.Leases, s.Arts, s.Apks, s.Ops, s.Bus, s.Audit)
 	s.Group.Text = s.Stream.InjectText
 	s.Scheduler = scheduler.New(db, s.Devices, s.Leases, s.Apks, s.Arts, s.Reports, s.Bus, s.Audit, scheduler.Config{
 		DataDir: cfg.DataDir, AppiumPath: cfg.AppiumPath, AppiumPorts: cfg.AppiumPorts, Location: cfg.Location(), PublicURL: cfg.PublicURL,
+		EnvPassthrough: cfg.JobEnvPassthrough, QueueTimeout: cfg.RunQueueTimeout.Duration, Grace: cfg.LeaseGrace.Duration,
+		HTTPClient: netguard.Client(cfg.OutboundAllowPrivate, 10*time.Second),
 	})
 	if err := s.Auth.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword); err != nil {
 		return nil, fmt.Errorf("初始化管理员失败：%w", err)
@@ -91,6 +97,7 @@ func New(cfg *config.Config, db *store.DB, adbc adb.Client) (*Server, error) {
 
 // Start 后台循环：租约 / 预约扫描、调度、性能采集、证据 / 审计清理。
 func (s *Server) Start(ctx context.Context) {
+	s.recoverAfterRestart()
 	go s.Leases.Run(ctx)
 	go s.Scheduler.Run(ctx)
 	go s.Ops.RunPerf(ctx)
@@ -107,6 +114,24 @@ func (s *Server) Start(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// recoverAfterRestart 进程重启：自动化 / 群控 / 批量的租约和会话都没有主人了，统一收尾（REQ-003）。
+// 人工租约保留，走 60 秒宽限期（Provider 重连后设备回来租约还在）。
+func (s *Server) recoverAfterRestart() {
+	if n := s.Leases.ReleaseOrphans("hub_restart"); n > 0 {
+		slog.Info("平台重启，释放孤儿租约", "count", n)
+	}
+	now := store.Now()
+	_, _ = s.DB.Exec(`UPDATE group_sessions SET status='ended', ended_at=? WHERE status='active'`, now)
+	_, _ = s.DB.Exec(`UPDATE group_executions SET status='canceled', finished_at=? WHERE status='running'`, now)
+	_, _ = s.DB.Exec(`UPDATE batch_op_items SET status='failed', message='平台重启，已中断', updated_at=? WHERE status IN ('queued','installing') AND batch_id IN (SELECT id FROM batch_ops WHERE status='running')`, now)
+	_, _ = s.DB.Exec(`UPDATE batch_ops SET status='done', finished_at=? WHERE status='running'`, now)
+}
+
+// Shutdown 退出前停掉自动化子进程（Appium / 脚本），避免变成孤儿进程。
+func (s *Server) Shutdown(timeout time.Duration) {
+	s.Scheduler.Shutdown(timeout)
 }
 
 func (s *Server) Handler() http.Handler { return s.recoverMW(s.cors(s.mux)) }
@@ -137,7 +162,7 @@ type handler func(c *Ctx) (any, error)
 
 func (s *Server) handle(pattern string, o opts, h handler) {
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		c := &Ctx{W: w, R: r, IP: clientIP(r), Status: http.StatusOK}
+		c := &Ctx{W: w, R: r, IP: clientIP(r, s.trusted), Status: http.StatusOK}
 		if !o.public {
 			p, err := s.Auth.Authenticate(bearer(r))
 			if err != nil {
@@ -312,7 +337,7 @@ func (s *Server) routes() {
 	s.handle("GET /api/v1/runs/{id}", user, s.getRun)
 	s.handle("POST /api/v1/runs/{id}/cancel", opts{audit: "run.cancel"}, s.cancelRun)
 	s.handle("GET /api/v1/artifacts/{id}", user, s.artifact)
-	s.handle("POST /api/v1/hooks/ci", opts{audit: "job.trigger"}, s.ciHook)
+	s.handle("POST /api/v1/hooks/ci", opts{audit: "job.trigger"}, s.ciHook) // 只接受 API Token 或 admin（见 ciHook）
 
 	// system（REQ-018、019）
 	s.handle("GET /api/v1/audit-logs", admin, s.auditLogs)

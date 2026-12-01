@@ -143,6 +143,12 @@ func (b *Builder) aggregate(r *RunReport) {
 	type key struct{ m, o string }
 	cells := map[key]*Cell{}
 	models, oses := map[string]bool{}, map[string]bool{}
+	anyJUnit := false
+	for _, it := range r.Items {
+		if it.Latest && it.CasesTotal > 0 {
+			anyJUnit = true
+		}
+	}
 	for _, it := range r.Items {
 		if !it.Latest {
 			continue
@@ -160,9 +166,17 @@ func (b *Builder) aggregate(r *RunReport) {
 		case "skip", "blocked", "cancel":
 			finished++
 		}
-		cases += it.CasesTotal
-		casesFailed += it.CasesFailed
-		casesSkipped += it.CasesSkipped
+		if anyJUnit {
+			// 按用例统计；失败但没有失败用例（脚本崩溃 / 没产出 JUnit / 退出码非 0）的设备记 1 个失败用例，
+			// 保证指标卡和矩阵、逐台结果一致（REQ-017）
+			cases += it.CasesTotal
+			casesFailed += it.CasesFailed
+			casesSkipped += it.CasesSkipped
+			if it.Status == "fail" && it.CasesFailed == 0 {
+				cases++
+				casesFailed++
+			}
+		}
 		if it.DeviceID == 0 || it.Model == "" {
 			continue
 		}
@@ -178,7 +192,7 @@ func (b *Builder) aggregate(r *RunReport) {
 		c.Status = worse(c.Status, cellStatus(it.Status))
 	}
 	m := Metrics{DeviceCount: len(devices), Passed: passed, Failed: failed, CasesTotal: cases}
-	if cases > 0 {
+	if anyJUnit {
 		m.FailedCases = casesFailed
 		if denom := cases - casesSkipped; denom > 0 {
 			m.PassRate = round4(float64(denom-casesFailed) / float64(denom))
