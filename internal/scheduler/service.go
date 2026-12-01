@@ -182,6 +182,29 @@ func (s *Service) recover() {
 	for id := range runs {
 		s.maybeFinish(id)
 	}
+	// 带 apkUrl、重启前还在下载的 Run：重新下载（下载协程随进程没了）（REQ-016）
+	type dl struct {
+		id  int64
+		url string
+	}
+	var dls []dl
+	if rows, err := s.db.Query(`SELECT id, apk_url FROM runs WHERE status=? AND apk_url!=''`, RunQueued); err == nil {
+		for rows.Next() {
+			var x dl
+			if rows.Scan(&x.id, &x.url) == nil {
+				dls = append(dls, x)
+			}
+		}
+		rows.Close()
+	}
+	for _, x := range dls {
+		slog.Info("平台重启，重新下载 APK", "run", x.id)
+		s.wg.Add(1)
+		go func(x dl) {
+			defer s.wg.Done()
+			s.downloadApk(x.id, x.url)
+		}(x)
+	}
 }
 
 // Shutdown Hub 退出：不再派发新任务，停掉所有正在跑的脚本 / Appium（整个进程组），等它们收尾（REQ-015）。
@@ -255,6 +278,8 @@ func (s *Service) Dispatch() {
 		// 只有 cron 触发的要等同一任务上一次跑完（「上一次还没跑完时，这次排队不并发」）；
 		// 手动 / CI 触发互不阻塞，避免一个卡住的 Run 堵死后面所有触发
 		if r.trigger == "cron" && first[r.jobID] != r.id {
+			// 还没轮到：排队超时从「可以调度」时才开始算，等待期间不断刷新 queued_at
+			_, _ = s.db.Exec(`UPDATE run_items SET queued_at=? WHERE run_id=? AND status=?`, store.Now(), r.id, ItemQueued)
 			continue
 		}
 		j, err := s.GetJob(r.jobID)
@@ -863,3 +888,6 @@ func (s *Service) Cancel(runID int64) (*RunSummary, error) {
 	s.finishRun(runID)
 	return s.GetRun(runID)
 }
+
+// RecoverForTest 测试用：模拟进程重启后的恢复。
+func (s *Service) RecoverForTest() { s.recover() }

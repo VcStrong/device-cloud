@@ -61,6 +61,9 @@ type TriggerOpts struct {
 	By          string
 }
 
+// ErrCronSkipped cron 到点时已有一次在排队，本次合并跳过。
+var ErrCronSkipped = errors.New("cron skipped")
+
 // Trigger 触发一次：生成 Run 和每个设备槽位的 RunItem，进入优先级队列（REQ-015）。
 func (s *Service) Trigger(o TriggerOpts) (int64, error) {
 	j, err := s.GetJob(o.JobID)
@@ -96,6 +99,15 @@ func (s *Service) Trigger(o TriggerOpts) (int64, error) {
 	}
 	if o.Trigger == "" {
 		o.Trigger = "manual"
+	}
+	if o.Trigger == "cron" {
+		// cron 间隔比任务耗时短时不无限堆积：同一任务最多一个在跑 + 一个排队，再来的这次跳过（REQ-015）
+		var n int
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM runs WHERE job_id=? AND trigger='cron' AND status IN ('queued','running')`, j.ID).Scan(&n)
+		if n >= 2 {
+			s.audit.Log(nil, "", "job.cron_skip", 0, fmt.Sprintf("jobId=%d", j.ID), "上一次还没跑完且已有一次在排队，本次跳过")
+			return 0, ErrCronSkipped
+		}
 	}
 	if o.By == "" {
 		o.By = o.Trigger

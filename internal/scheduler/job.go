@@ -282,7 +282,7 @@ func (s *Service) schedule(jobID int64, spec string) {
 		return
 	}
 	id, err := s.cron.AddFunc(spec, func() {
-		if _, err := s.Trigger(TriggerOpts{JobID: jobID, Trigger: "cron"}); err != nil {
+		if _, err := s.Trigger(TriggerOpts{JobID: jobID, Trigger: "cron"}); err != nil && !errors.Is(err, ErrCronSkipped) {
 			s.bus.Publish("alert", map[string]any{"level": "warn", "message": fmt.Sprintf("定时任务 %d 触发失败：%s", jobID, errs.As(err).Msg)})
 		}
 	})
