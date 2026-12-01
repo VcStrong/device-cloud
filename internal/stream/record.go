@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 // recorder 录屏：把 H.264 流封装成 MP4，最长 10 分钟（REQ-010）。
 type recorder struct {
 	m        *Manager
+	leaseID  int64
 	s        *session
 	deviceID int64
 	w        *MP4Writer
@@ -71,7 +73,7 @@ func (r *recorder) finish(reason string) {
 		delete(m.recs, r.deviceID)
 	}
 	if r.result != nil {
-		m.lastRec[r.deviceID] = r.result
+		m.lastRec[r.deviceID] = lastRecording{leaseID: r.leaseID, artifact: r.result}
 	}
 	m.mu.Unlock()
 	if s := r.s; s != nil {
@@ -95,7 +97,7 @@ func errString(err error) string {
 }
 
 // StartRecording 开始录屏（已在录则返回当前状态）。
-func (m *Manager) StartRecording(deviceID int64) (*RecordingState, error) {
+func (m *Manager) StartRecording(deviceID, leaseID int64) (*RecordingState, error) {
 	m.mu.Lock()
 	if r := m.recs[deviceID]; r != nil {
 		m.mu.Unlock()
@@ -118,7 +120,7 @@ func (m *Manager) StartRecording(deviceID int64) (*RecordingState, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &recorder{m: m, s: s, deviceID: deviceID, w: w, pending: p, started: time.Now().UTC(), doneCh: make(chan struct{})}
+	r := &recorder{m: m, s: s, deviceID: deviceID, leaseID: leaseID, w: w, pending: p, started: time.Now().UTC(), doneCh: make(chan struct{})}
 	r.timer = time.AfterFunc(m.recordMax, func() { r.finish("max_duration") })
 	_, pk := s.bootstrap()
 	for _, x := range pk {
@@ -129,6 +131,7 @@ func (m *Manager) StartRecording(deviceID int64) (*RecordingState, error) {
 		s.mu.Unlock()
 		r.timer.Stop()
 		_ = w.Close()
+		_ = os.Remove(p.Path) // 并发 start 失败的一方清掉临时文件
 		return nil, errs.BadRequest("这台设备已经在录屏")
 	}
 	s.recorder = r
@@ -145,15 +148,16 @@ func (m *Manager) StartRecording(deviceID int64) (*RecordingState, error) {
 	return &RecordingState{DeviceID: deviceID, Recording: true, StartedAt: &st, MaxSeconds: int(m.recordMax.Seconds())}, nil
 }
 
-// StopRecording 停止录屏，返回 MP4 证据；已自动停止（10 分钟 / 掉线）的返回最后一次结果。
-func (m *Manager) StopRecording(deviceID int64) (*RecordingState, error) {
+// StopRecording 停止录屏，返回 MP4 证据；本租约内已自动停止（10 分钟 / 掉线）的返回那一次结果，
+// 不会返回上一个占用人的录屏。
+func (m *Manager) StopRecording(deviceID, leaseID int64) (*RecordingState, error) {
 	m.mu.Lock()
 	r := m.recs[deviceID]
-	last := m.lastRec[deviceID]
+	last, hasLast := m.lastRec[deviceID]
 	m.mu.Unlock()
 	if r == nil {
-		if last != nil {
-			return &RecordingState{DeviceID: deviceID, Recording: false, Artifact: last, MaxSeconds: int(m.recordMax.Seconds())}, nil
+		if hasLast && last.leaseID == leaseID && last.artifact != nil {
+			return &RecordingState{DeviceID: deviceID, Recording: false, Artifact: last.artifact, MaxSeconds: int(m.recordMax.Seconds())}, nil
 		}
 		return nil, errs.BadRequest("当前没有在录屏")
 	}
@@ -173,5 +177,5 @@ func (m *Manager) Recording(deviceID int64) *RecordingState {
 		st := r.started
 		return &RecordingState{DeviceID: deviceID, Recording: true, StartedAt: &st, MaxSeconds: int(m.recordMax.Seconds())}
 	}
-	return &RecordingState{DeviceID: deviceID, MaxSeconds: int(m.recordMax.Seconds()), Artifact: m.lastRec[deviceID]}
+	return &RecordingState{DeviceID: deviceID, MaxSeconds: int(m.recordMax.Seconds())}
 }

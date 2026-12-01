@@ -46,7 +46,12 @@ type Manager struct {
 	conns    map[int64]map[*websocket.Conn]struct{}
 	idem     map[int64]*idemCache
 	recs     map[int64]*recorder
-	lastRec  map[int64]*report.Artifact
+	lastRec  map[int64]lastRecording
+}
+
+type lastRecording struct {
+	leaseID  int64
+	artifact *report.Artifact
 }
 
 func NewManager(dev *device.Service, leases *lease.Service, arts *report.Artifacts, bus *events.Bus, serverPath string, maxLive int, recordMax time.Duration) *Manager {
@@ -58,7 +63,7 @@ func NewManager(dev *device.Service, leases *lease.Service, arts *report.Artifac
 	}
 	m := &Manager{dev: dev, leases: leases, arts: arts, bus: bus, serverPath: serverPath, maxLive: maxLive, recordMax: recordMax,
 		sessions: map[int64]*session{}, starting: map[int64]chan struct{}{}, conns: map[int64]map[*websocket.Conn]struct{}{},
-		idem: map[int64]*idemCache{}, recs: map[int64]*recorder{}, lastRec: map[int64]*report.Artifact{}}
+		idem: map[int64]*idemCache{}, recs: map[int64]*recorder{}, lastRec: map[int64]lastRecording{}}
 	// 租约释放：5 秒内关掉控制 / 视频通道（REQ-006）
 	leases.OnRelease(func(l *lease.Lease, reason string) {
 		m.CloseDevice(l.DeviceID, CloseNoLease, lease.ReasonText(reason))
@@ -66,7 +71,7 @@ func NewManager(dev *device.Service, leases *lease.Service, arts *report.Artifac
 		delete(m.idem, l.ID)
 		m.mu.Unlock()
 		if reason != lease.ReasonOffline {
-			if _, err := m.StopRecording(l.DeviceID); err == nil {
+			if _, err := m.StopRecording(l.DeviceID, l.ID); err == nil {
 				slog.Info("租约释放，录屏已停止", "device", l.DeviceID)
 			}
 		}
@@ -207,8 +212,9 @@ func (m *Manager) CloseDevice(deviceID int64, code int, reason string) {
 		list = append(list, c)
 	}
 	m.mu.Unlock()
+	// 每条连接各自关（关闭握手最多等几秒），互不拖累
 	for _, c := range list {
-		_ = c.Close(websocket.StatusCode(code), truncReason(reason))
+		go func(c *websocket.Conn) { _ = c.Close(websocket.StatusCode(code), truncReason(reason)) }(c)
 	}
 }
 
@@ -260,6 +266,8 @@ type AuthResult struct {
 	Principal *auth.Principal
 	Lease     *lease.Lease
 	Err       error
+	// Recheck 定期复查登录态（Token 被删 / JWT 过期就断开）
+	Recheck func() error
 }
 
 func closeFor(c *websocket.Conn, err error) {
@@ -283,6 +291,37 @@ func accept(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
 	return c, nil
 }
 
+// guardLease 接入后再校验一次租约（Accept 前校验到 track 之间可能已被释放），之后每 2 秒复查，
+// 失效就以 4403 关闭（REQ-006/009）。返回 false 表示已关闭。
+func (m *Manager) guardLease(ctx context.Context, c *websocket.Conn, deviceID int64, a AuthResult) bool {
+	if _, err := m.leases.Validate(a.Principal, a.Lease.ID, deviceID); err != nil {
+		closeFor(c, err)
+		return false
+	}
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if _, err := m.leases.Validate(a.Principal, a.Lease.ID, deviceID); err != nil {
+					closeFor(c, err)
+					return
+				}
+				if a.Recheck != nil {
+					if err := a.Recheck(); err != nil {
+						closeFor(c, err)
+						return
+					}
+				}
+			}
+		}
+	}()
+	return true
+}
+
 // ServeVideo 视频 WS（REQ-008）。query：mode=live|snapshot，fps=1|2，quality=high|medium|low。
 // 首条文本消息 {type:codec,...}，之后二进制消息是 H.264 Annex-B 包（config 包含 SPS/PPS）；
 // 快照模式下二进制消息是 JPEG。文本消息：mode / rotation / codec / offline / pong。
@@ -298,6 +337,11 @@ func (m *Manager) ServeVideo(w http.ResponseWriter, r *http.Request, deviceID in
 	}
 	untrack := m.track(deviceID, c)
 	defer untrack()
+	gctx, gcancel := context.WithCancel(r.Context())
+	defer gcancel()
+	if !m.guardLease(gctx, c, deviceID, a) {
+		return
+	}
 	m.leases.MarkOpened(a.Lease.ID)
 
 	q := r.URL.Query()
@@ -438,8 +482,13 @@ func (m *Manager) ServeControl(w http.ResponseWriter, r *http.Request, deviceID 
 	}
 	untrack := m.track(deviceID, c)
 	defer untrack()
-	m.leases.MarkOpened(a.Lease.ID)
 	ctx := r.Context()
+	gctx, gcancel := context.WithCancel(ctx)
+	defer gcancel()
+	if !m.guardLease(gctx, c, deviceID, a) {
+		return
+	}
+	m.leases.MarkOpened(a.Lease.ID)
 	var wmu sync.Mutex
 	send := func(v any) {
 		b, _ := json.Marshal(v)
@@ -503,6 +552,12 @@ func (m *Manager) ServeControl(w http.ResponseWriter, r *http.Request, deviceID 
 		if err := json.Unmarshal(b, &msg); err != nil {
 			send(Ack{Ack: 0, OK: false, Error: "消息格式错误"})
 			continue
+		}
+		// 每条指令执行前都校验租约（REQ-009）
+		if _, err := m.leases.Validate(a.Principal, a.Lease.ID, deviceID); err != nil {
+			send(Ack{Ack: msg.Seq, OK: false, Error: errs.As(err).Msg})
+			closeFor(c, err)
+			return
 		}
 		if cached, ok := m.idemGet(a.Lease.ID, msg.Idem); ok {
 			cached.Dup = true
@@ -578,12 +633,12 @@ func (m *Manager) fallbackExec(ctx context.Context, deviceID int64, msg ControlM
 	default:
 		return fmt.Errorf("实时控制通道不可用，暂不支持 %s", msg.Type)
 	}
-	_, code, err := t.Client.Shell(ctx, t.AdbSerial, cmd)
+	out, code, err := t.Client.Shell(ctx, t.AdbSerial, cmd)
 	if err != nil {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("adb input 执行失败（退出码 %d）", code)
+		return fmt.Errorf("adb input 执行失败（退出码 %d）：%s", code, strings.TrimSpace(out))
 	}
 	return nil
 }
