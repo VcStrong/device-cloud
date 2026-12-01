@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- launchd 常驻：把路径改成实际部署目录后
+     首个 admin 不要写在 plist 里：先在终端运行一次
+       DC_ADMIN_USER=admin DC_ADMIN_PASSWORD='<自己的强口令>' /opt/device-cloud/bin/hub -config /opt/device-cloud/config.yaml
+     看到「已启动」后 Ctrl+C，再
      cp deploy/com.device-cloud.hub.plist ~/Library/LaunchAgents/ && launchctl load ~/Library/LaunchAgents/com.device-cloud.hub.plist -->
 <plist version="1.0">
 <dict>
@@ -14,8 +17,6 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-    <key>DC_ADMIN_USER</key><string>admin</string>
-    <key>DC_ADMIN_PASSWORD</key><string>CHANGE_ME</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

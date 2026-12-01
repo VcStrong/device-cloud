@@ -5,6 +5,7 @@ package api
 import (
 	"encoding/json"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -127,17 +128,66 @@ func decodeOptional(r *http.Request, v any) error {
 	return err
 }
 
-func clientIP(r *http.Request) string {
-	if v := r.Header.Get("X-Forwarded-For"); v != "" {
-		ip, _, _ := strings.Cut(v, ",")
-		return strings.TrimSpace(ip)
+// clientIP 来源 IP：只有直连地址在 trusted_proxies 里时才信任 X-Forwarded-For / X-Real-IP（REQ-018）。
+func clientIP(r *http.Request, trusted []*net.IPNet) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
 	}
-	if v := r.Header.Get("X-Real-IP"); v != "" {
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if ip == nil || !inNets(ip, trusted) {
+		return host
+	}
+	if v := r.Header.Get("X-Forwarded-For"); v != "" {
+		// 从右往左取第一个不是可信代理的地址
+		parts := strings.Split(v, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			p := strings.TrimSpace(parts[i])
+			pip := net.ParseIP(p)
+			if pip == nil {
+				break
+			}
+			if !inNets(pip, trusted) || i == 0 {
+				return p
+			}
+		}
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(v) != nil {
 		return v
 	}
-	host := r.RemoteAddr
-	if i := strings.LastIndex(host, ":"); i > 0 {
-		host = host[:i]
+	return host
+}
+
+func inNets(ip net.IP, nets []*net.IPNet) bool {
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
 	}
-	return strings.Trim(host, "[]")
+	return false
+}
+
+// ParseCIDRs 解析 trusted_proxies（单个 IP 当 /32 或 /128）。
+func ParseCIDRs(list []string) []*net.IPNet {
+	var out []*net.IPNet
+	for _, s := range list {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "/") {
+			if ip := net.ParseIP(s); ip != nil {
+				if ip.To4() != nil {
+					s += "/32"
+				} else {
+					s += "/128"
+				}
+			}
+		}
+		if _, n, err := net.ParseCIDR(s); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
 }

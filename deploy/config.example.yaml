@@ -29,3 +29,14 @@ audit_retention: 4320h     # 180 天
 max_live_streams: 6
 max_devices_per_provider: 30
 shell_timeout: 30s
+
+# 只有来自这些地址（反向代理）的请求才信任 X-Forwarded-For / X-Real-IP，审计记来源 IP 用
+trusted_proxies: []          # 例如 ["127.0.0.1", "10.0.0.0/8"]
+# CI 的 apkUrl 下载 / callbackUrl 回调能否访问内网（Jenkins 一般在内网）。
+# 回环、链路本地（含 169.254.169.254 云元数据）、组播地址始终禁止。
+outbound_allow_private: true
+# 自动化脚本默认只继承 PATH / HOME / LANG / ANDROID_HOME / JAVA_HOME / 代理 等白名单环境变量，
+# 需要额外传给脚本的在这里列（DC_ 开头的不会放行）
+job_env_passthrough: []
+# 任务项排队超过这个时间还拿不到设备就标 blocked，Run 正常结束
+run_queue_timeout: 2h

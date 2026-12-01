@@ -136,7 +136,7 @@ func (s *Service) WriteCSV(w io.Writer, f Filter) error {
 		if e.DeviceID > 0 {
 			dev = fmt.Sprint(e.DeviceID)
 		}
-		_ = cw.Write([]string{e.At.Format(time.RFC3339), e.ActorType, e.Actor, e.IP, e.Action, dev, e.Params, e.Result})
+		_ = cw.Write([]string{e.At.Format(time.RFC3339), csvSafe(e.ActorType), csvSafe(e.Actor), csvSafe(e.IP), csvSafe(e.Action), dev, csvSafe(e.Params), csvSafe(e.Result)})
 	}
 	cw.Flush()
 	return cw.Error()
@@ -149,4 +149,26 @@ func (s *Service) Cleanup() (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// csvSafe 防 CSV 公式注入：以 = + - @ 制表符 回车开头的单元格前面加单引号。
+func csvSafe(v string) string {
+	if v != "" && strings.ContainsRune("=+-@\t\r", rune(v[0])) {
+		return "'" + v
+	}
+	return v
+}
+
+// SanitizeName 外部传入的名字（例如登录失败时的用户名）：去控制字符、限长 64。
+func SanitizeName(v string) string {
+	v = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
+	if r := []rune(v); len(r) > 64 {
+		v = string(r[:64]) + "…"
+	}
+	return v
 }

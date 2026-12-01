@@ -20,7 +20,7 @@ func (s *Server) login(c *Ctx) (any, error) {
 		return nil, errs.BadRequest("账号和密码不能为空")
 	}
 	res, err := s.Auth.Login(in.Username, in.Password)
-	actor := &auth.Principal{Type: "user", Name: in.Username}
+	actor := &auth.Principal{Type: "anonymous", Name: audit.SanitizeName(in.Username)}
 	if err == nil {
 		actor = &auth.Principal{Type: "user", ID: res.User.ID, Name: res.User.Username, Role: res.User.Role}
 		s.Audit.Log(actor, c.IP, "auth.login", 0, "", "ok")

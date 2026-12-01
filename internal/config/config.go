@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -45,6 +46,16 @@ type Config struct {
 	MaxLiveStreams    int   `yaml:"max_live_streams"`
 	MaxDevices        int   `yaml:"max_devices_per_provider"`
 	ShellTimeout      Dur   `yaml:"shell_timeout"`
+
+	// TrustedProxies 只有来自这些地址（CIDR / IP）的请求才信任 X-Forwarded-For / X-Real-IP
+	TrustedProxies []string `yaml:"trusted_proxies"`
+	// OutboundAllowPrivate CI 下载 APK / 回调能否访问内网地址（10/8、172.16/12、192.168/16 等）。
+	// 回环、链路本地（含云元数据 169.254.169.254）、组播、未指定地址始终禁止。
+	OutboundAllowPrivate bool `yaml:"outbound_allow_private"`
+	// JobEnvPassthrough 自动化脚本额外继承的 Hub 环境变量（默认只给 PATH / HOME / ANDROID_HOME 等白名单）
+	JobEnvPassthrough []string `yaml:"job_env_passthrough"`
+	// RunQueueTimeout 任务项排队超过这个时间还拿不到设备就标成 blocked
+	RunQueueTimeout Dur `yaml:"run_queue_timeout"`
 }
 
 // Dur 支持 "30m" 这类写法。
@@ -82,6 +93,9 @@ func Default() *Config {
 		MaxLiveStreams:    6,
 		MaxDevices:        30,
 		ShellTimeout:      Dur{30 * time.Second},
+
+		OutboundAllowPrivate: true,
+		RunQueueTimeout:      Dur{2 * time.Hour},
 	}
 }
 
@@ -116,12 +130,20 @@ func Load(path string) (*Config, error) {
 	env("DC_APPIUM", &c.AppiumPath)
 	env("DC_SCRCPY_SERVER", &c.ScrcpyPath)
 	env("DC_TIMEZONE", &c.Timezone)
+	if v := os.Getenv("DC_TRUSTED_PROXIES"); v != "" {
+		c.TrustedProxies = strings.Split(v, ",")
+	}
+	if v := os.Getenv("DC_OUTBOUND_ALLOW_PRIVATE"); v != "" {
+		c.OutboundAllowPrivate, _ = strconv.ParseBool(v)
+	}
 	if v := os.Getenv("DC_EMBEDDED_PROVIDER"); v != "" {
 		c.EmbeddedProvider, _ = strconv.ParseBool(v)
 	}
+	c.ScrcpyPath = resolveAsset(c.ScrcpyPath)
 	if c.ProviderName == "" {
 		h, _ := os.Hostname()
 		c.ProviderName = h
+		c.ScrcpyPath = resolveAsset(c.ScrcpyPath)
 		if c.ProviderName == "" {
 			c.ProviderName = "local"
 		}
@@ -140,4 +162,30 @@ func (c *Config) Location() *time.Location {
 		return time.FixedZone("CST", 8*3600)
 	}
 	return loc
+}
+
+// resolveAsset 相对路径的资源（scrcpy-server）：先按当前目录找，找不到再按可执行文件所在目录及其上一级找，
+// 这样从任意目录、或 launchd 启动 bin/hub 都能找到 assets/。
+func resolveAsset(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if _, err := os.Stat(p); err == nil {
+		abs, _ := filepath.Abs(p)
+		return abs
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		for _, base := range []string{dir, filepath.Dir(dir)} {
+			if cand := filepath.Join(base, p); fileExists(cand) {
+				return cand
+			}
+		}
+	}
+	return p
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }

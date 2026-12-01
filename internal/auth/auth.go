@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -81,6 +82,10 @@ func hashToken(t string) string {
 func (s *Service) EnsureAdmin(username, password string) error {
 	if username == "" || password == "" {
 		return nil
+	}
+	switch strings.ToLower(password) {
+	case "change_me", "changeme", "password", "12345678", "admin123", "admin1234":
+		return fmt.Errorf("DC_ADMIN_PASSWORD 是公开的弱口令，请换一个")
 	}
 	var n int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE username=?`, username).Scan(&n)
@@ -184,18 +189,7 @@ func (s *Service) Login(username, password string) (*LoginResult, error) {
 		return nil, errs.TooMany("连续输错 %d 次，账号已锁定，请 %d 分钟后再试", MaxFailures, mins)
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
-		failed++
-		if locked.Valid && !store.P(locked.String).After(now) {
-			failed = 1 // 上一次锁定已过期，重新计数
-		}
-		var lockVal any
-		if failed >= MaxFailures {
-			lockVal = store.T(now.Add(LockDuration))
-			_, _ = s.db.Exec(`UPDATE users SET failed_count=0, locked_until=? WHERE id=?`, lockVal, u.ID)
-			return nil, errs.TooMany("连续输错 %d 次，账号已锁定，请 10 分钟后再试", MaxFailures)
-		}
-		_, _ = s.db.Exec(`UPDATE users SET failed_count=?, locked_until=NULL WHERE id=?`, failed, u.ID)
-		return nil, errs.Unauthorized("账号或密码错误")
+		return nil, s.recordFailure(u.ID, now)
 	}
 	_, _ = s.db.Exec(`UPDATE users SET failed_count=0, locked_until=NULL WHERE id=?`, u.ID)
 	exp := now.Add(s.ttl).UTC().Truncate(time.Second)
@@ -205,6 +199,40 @@ func (s *Service) Login(username, password string) (*LoginResult, error) {
 		return nil, err
 	}
 	return &LoginResult{Token: tok, ExpiresAt: exp, User: u}, nil
+}
+
+// recordFailure 原子地累计失败次数（单条 UPDATE … RETURNING，在事务里），到 5 次锁 10 分钟（REQ-001）。
+func (s *Service) recordFailure(uid int64, now time.Time) error {
+	nowS := store.T(now)
+	var locked bool
+	err := s.db.Tx(context.Background(), func(tx *sql.Tx) error {
+		var failed int
+		var lockedUntil sql.NullString
+		// 上一次锁定已过期：从 1 重新计数；否则 +1
+		err := tx.QueryRow(`UPDATE users SET
+			failed_count = CASE WHEN locked_until IS NOT NULL AND locked_until<=? THEN 1 ELSE failed_count+1 END,
+			locked_until = CASE WHEN locked_until IS NOT NULL AND locked_until<=? THEN NULL ELSE locked_until END
+			WHERE id=? RETURNING failed_count, locked_until`, nowS, nowS, uid).Scan(&failed, &lockedUntil)
+		if err != nil {
+			return err
+		}
+		if lockedUntil.Valid && store.P(lockedUntil.String).After(now) {
+			locked = true // 并发请求里别的请求已经锁上了
+			return nil
+		}
+		if failed >= MaxFailures {
+			locked = true
+			_, err = tx.Exec(`UPDATE users SET failed_count=0, locked_until=? WHERE id=?`, store.T(now.Add(LockDuration)), uid)
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if locked {
+		return errs.TooMany("连续输错 %d 次，账号已锁定，请 10 分钟后再试", MaxFailures)
+	}
+	return errs.Unauthorized("账号或密码错误")
 }
 
 // Authenticate 校验 Bearer：JWT 或 API Token。
@@ -244,10 +272,12 @@ func (s *Service) authToken(t string) (*Principal, error) {
 	if err != nil {
 		return nil, errs.Unauthorized("API Token 无效")
 	}
-	role := RoleAdmin
-	if u, err := s.GetUser(uid); err == nil {
-		role = u.Role
+	// 创建者已被删除：Token 一并失效（fail-closed）
+	u, err := s.GetUser(uid)
+	if err != nil {
+		return nil, errs.Unauthorized("API Token 无效")
 	}
+	role := u.Role
 	_, _ = s.db.Exec(`UPDATE api_tokens SET last_used_at=? WHERE id=?`, store.T(s.now()), id)
 	return &Principal{Type: "token", ID: uid, TokenID: id, Name: name, Role: role}, nil
 }
