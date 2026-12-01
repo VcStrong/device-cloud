@@ -1,0 +1,290 @@
+// Package adbtest 测试用的假 adb：不需要真机即可跑通接口测试。
+package adbtest
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+
+	"github.com/VcStrong/device-cloud/internal/adb"
+)
+
+type Dev struct {
+	Serial   string
+	SerialNo string // ro.serialno（为空时等于 Serial；Wi-Fi 切换测试用）
+	State    string
+	Brand    string
+	Model    string
+	SDK      int
+	Rel      string
+	W, H     int
+}
+
+type Fake struct {
+	mu    sync.Mutex
+	devs  map[string]*Dev
+	ch    chan []adb.Entry
+	Calls []string
+	// FailInstall 包含这个子串的 apk 路径安装失败
+	FailInstall string
+	// FailShell 命令包含这个子串时返回退出码 1
+	FailShell string
+	Files     map[string][]byte
+	shellLog  string
+}
+
+func New() *Fake {
+	return &Fake{devs: map[string]*Dev{}, ch: make(chan []adb.Entry, 16), Files: map[string][]byte{}}
+}
+
+func (d *Dev) id() string {
+	if d.SerialNo != "" {
+		return d.SerialNo
+	}
+	return d.Serial
+}
+
+func (f *Fake) entries() []adb.Entry {
+	var out []adb.Entry
+	for _, d := range f.devs {
+		out = append(out, adb.Entry{Serial: d.Serial, State: d.State})
+	}
+	return out
+}
+
+// Plug 接上（或改状态）一台设备。
+func (f *Fake) Plug(d Dev) {
+	f.mu.Lock()
+	if d.State == "" {
+		d.State = "device"
+	}
+	if d.W == 0 {
+		d.W, d.H = 1080, 2400
+	}
+	if d.SDK == 0 {
+		d.SDK, d.Rel = 33, "13"
+	}
+	f.devs[d.Serial] = &d
+	e := f.entries()
+	f.mu.Unlock()
+	f.ch <- e
+}
+
+func (f *Fake) Unplug(serial string) {
+	f.mu.Lock()
+	delete(f.devs, serial)
+	e := f.entries()
+	f.mu.Unlock()
+	f.ch <- e
+}
+
+func (f *Fake) log(s string) {
+	f.mu.Lock()
+	f.Calls = append(f.Calls, s)
+	f.mu.Unlock()
+}
+
+func (f *Fake) logFile() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.shellLog == "" {
+		tf, _ := os.CreateTemp("", "fake-adb-shell-*.log")
+		tf.Close()
+		f.shellLog = tf.Name()
+	}
+	return f.shellLog
+}
+
+// Called 是否调用过包含 sub 的命令（含常驻 shell 里执行的）。
+func (f *Fake) Called(sub string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.shellLog != "" {
+		if b, err := os.ReadFile(f.shellLog); err == nil && strings.Contains(string(b), sub) {
+			return true
+		}
+	}
+	for _, c := range f.Calls {
+		if strings.Contains(c, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *Fake) dev(serial string) (*Dev, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	d := f.devs[serial]
+	if d == nil || d.State != "device" {
+		return nil, fmt.Errorf("error: device '%s' not found", serial)
+	}
+	return d, nil
+}
+
+func (f *Fake) Version(ctx context.Context) (string, error) {
+	return "Android Debug Bridge version fake", nil
+}
+func (f *Fake) StartServer(ctx context.Context) error { return nil }
+
+func (f *Fake) TrackDevices(ctx context.Context) (<-chan []adb.Entry, error) {
+	out := make(chan []adb.Entry, 16)
+	f.mu.Lock()
+	first := f.entries()
+	f.mu.Unlock()
+	go func() {
+		defer close(out)
+		out <- first
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case e := <-f.ch:
+				out <- e
+			}
+		}
+	}()
+	return out, nil
+}
+
+func (f *Fake) Shell(ctx context.Context, serial, cmd string) (string, int, error) {
+	f.log("shell " + serial + " " + cmd)
+	d, err := f.dev(serial)
+	if err != nil {
+		return "", 1, err
+	}
+	if f.FailShell != "" && strings.Contains(cmd, f.FailShell) {
+		return "fake failure", 1, nil
+	}
+	switch {
+	case strings.HasPrefix(cmd, "getprop;"):
+		props := fmt.Sprintf("[ro.serialno]: [%s]\n[ro.product.brand]: [%s]\n[ro.product.model]: [%s]\n[ro.build.version.release]: [%s]\n[ro.build.version.sdk]: [%d]\n[ro.product.cpu.abi]: [arm64-v8a]\n", d.id(), d.Brand, d.Model, d.Rel, d.SDK)
+		return props + "__DC_SEP__\nPhysical size: " + fmt.Sprintf("%dx%d", d.W, d.H) + "\n__DC_SEP__\n" + battery + "__DC_SEP__\n  NetworkAgentInfo{ ni{[type: WIFI[]] }\n", 0, nil
+	case strings.HasPrefix(cmd, "getprop ro.serialno"):
+		return d.id() + "\n", 0, nil
+	case strings.HasPrefix(cmd, "dumpsys battery"):
+		return battery + "__DC_SEP__\n  NetworkAgentInfo{ WIFI }\n", 0, nil
+	case strings.HasPrefix(cmd, "head -1 /proc/stat"):
+		return "cpu  100 0 100 800 0 0 0 0 0 0\n__SEP__\nMemTotal: 4000 kB\nMemFree: 1000 kB\nMemAvailable: 2000 kB\n__SEP__\n" + battery, 0, nil
+	case cmd == "echo ok":
+		return "ok\n", 0, nil
+	case strings.HasPrefix(cmd, "pm list packages"):
+		return "package:com.example.demo versionCode:12\npackage:com.foo.bar versionCode:3\n", 0, nil
+	case strings.HasPrefix(cmd, "pm uninstall"), strings.HasPrefix(cmd, "pm clear"):
+		return "Success\n", 0, nil
+	case strings.HasPrefix(cmd, "monkey"):
+		return "Events injected: 1\n", 0, nil
+	case strings.HasPrefix(cmd, "ls -la"):
+		return "total 8\ndrwxrwx--x 2 root sdcard_rw 4096 2026-12-01 10:00 Download\n-rw-rw---- 1 root sdcard_rw 12 2026-12-01 10:01 a.txt\n", 0, nil
+	case strings.HasPrefix(cmd, "sleep"):
+		<-ctx.Done()
+		return "", -1, ctx.Err()
+	}
+	return "", 0, nil
+}
+
+const battery = "Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  status: 2\n  level: 88\n  temperature: 301\n"
+
+// PNG 生成一张测试截图。
+func PNG(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{uint8(x), uint8(y), 128, 255})
+		}
+	}
+	var b bytes.Buffer
+	_ = png.Encode(&b, img)
+	return b.Bytes()
+}
+
+func (f *Fake) ExecOut(ctx context.Context, serial, cmd string) ([]byte, error) {
+	f.log("exec-out " + serial + " " + cmd)
+	d, err := f.dev(serial)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(cmd, "screencap") {
+		return PNG(d.W/10, d.H/10), nil
+	}
+	return nil, errors.New("unsupported")
+}
+
+func (f *Fake) Push(ctx context.Context, serial, local, remote string) error {
+	f.log("push " + serial + " " + remote)
+	if _, err := f.dev(serial); err != nil {
+		return err
+	}
+	if strings.Contains(remote, "scrcpy") {
+		return errors.New("fake: no scrcpy")
+	}
+	b, err := os.ReadFile(local)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.Files[remote] = b
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *Fake) Pull(ctx context.Context, serial, remote, local string) error {
+	f.log("pull " + serial + " " + remote)
+	if _, err := f.dev(serial); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	b, ok := f.Files[remote]
+	f.mu.Unlock()
+	if !ok {
+		return errors.New("remote object '" + remote + "' does not exist")
+	}
+	return os.WriteFile(local, b, 0o644)
+}
+
+func (f *Fake) Install(ctx context.Context, serial, apk string, reinstall bool) (string, error) {
+	f.log("install " + serial + " " + apk)
+	if _, err := f.dev(serial); err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	fail := f.FailInstall != "" && strings.Contains(serial+apk, f.FailInstall)
+	f.mu.Unlock()
+	if fail {
+		return "Performing Streamed Install\nadb: failed to install: Failure [INSTALL_FAILED_VERSION_DOWNGRADE]", errors.New("INSTALL_FAILED_VERSION_DOWNGRADE")
+	}
+	return "Performing Streamed Install\nSuccess\n", nil
+}
+
+func (f *Fake) Forward(ctx context.Context, serial, local, remote string) error {
+	return errors.New("fake: forward unsupported")
+}
+func (f *Fake) ForwardRemove(ctx context.Context, serial, local string) error { return nil }
+func (f *Fake) Connect(ctx context.Context, addr string) error                { return nil }
+func (f *Fake) Reconnect(ctx context.Context, serial string) error            { return nil }
+
+// Command logcat 输出几行；shell 是一个回显 marker 的假 shell。
+func (f *Fake) Command(ctx context.Context, serial string, args ...string) *exec.Cmd {
+	f.log("cmd " + serial + " " + strings.Join(args, " "))
+	if len(args) > 0 && args[0] == "logcat" {
+		return exec.CommandContext(ctx, "sh", "-c", `echo "12-01 10:00:00.000  100  100 I Demo: hello info"; echo "12-01 10:00:00.001  100  100 E Demo: boom error"; sleep 30`)
+	}
+	if len(args) == 1 && args[0] == "shell" {
+		// 常驻 shell：记录每条命令（Called 能查到），命中 FailShell 返回退出码 1
+		f.mu.Lock()
+		pat := f.FailShell
+		f.mu.Unlock()
+		c := exec.CommandContext(ctx, "sh", "-c", `while IFS= read -r l; do echo "$l" >> "$DC_LOG"; m="${l##*; echo }"; set -- $m; code=0; if [ -n "$FAILPAT" ]; then case "$l" in *"$FAILPAT"*) code=1;; esac; fi; echo "$1 $code"; done`)
+		c.Env = append(os.Environ(), "DC_LOG="+f.logFile(), "FAILPAT="+pat)
+		return c
+	}
+	return exec.CommandContext(ctx, "sh", "-c", "exit 0")
+}
