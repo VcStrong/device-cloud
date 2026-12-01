@@ -21,12 +21,16 @@ export function backoffDelay(attempt, base = 1000, max = 30000) {
  *   query?: () => Record<string, any>,
  *   binaryType?: BinaryType,
  *   onOpen?: (ws: WebSocket) => void,
+ *   onReady?: (ws: WebSocket) => void,  // 收到首条消息（真正连上）
  *   onMessage?: (ev: MessageEvent) => void,
  *   onState?: (s: WsState, info?: {code?: number, reason?: string, delay?: number}) => void,
  *   onFatal?: (code: number, reason: string) => void,
  *   reconnect?: boolean,
  * }} WsOptions
  */
+/** 连接保持这么久就算稳定，断开后退避从 1 秒重新算 */
+export const STABLE_MS = 15000;
+
 export class ReconnectingWS {
   /** @param {string} path @param {WsOptions} opts */
   constructor(path, opts = {}) {
@@ -54,16 +58,29 @@ export class ReconnectingWS {
     }
     ws.binaryType = this.opts.binaryType || 'arraybuffer';
     this.ws = ws;
+    let ready = false;
+    let openedAt = 0;
     ws.onopen = () => {
-      this.attempt = 0;
+      // 注意：服务端会先 accept 再用关闭码拒绝（设备离线 / 不可用），所以 onopen 不清零退避，
+      // 收到首条消息才算真正连上（见 onmessage）
+      openedAt = Date.now();
       this.opts.onState?.('open');
       this.opts.onOpen?.(ws);
     };
-    ws.onmessage = (ev) => this.opts.onMessage?.(ev);
+    ws.onmessage = (ev) => {
+      if (!ready) {
+        ready = true;
+        this.attempt = 0;
+        this.opts.onReady?.(ws);
+      }
+      this.opts.onMessage?.(ev);
+    };
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
       this.ws = null;
       if (this.stopped) return;
+      // 连得够久（没消息的 logcat 等）也算稳定过，下次从 1 秒开始
+      if (openedAt && Date.now() - openedAt >= STABLE_MS) this.attempt = 0;
       if (ev.code === 4401) {
         this.stopped = true;
         this.opts.onState?.('closed', { code: ev.code, reason: ev.reason });

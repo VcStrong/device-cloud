@@ -1,5 +1,5 @@
 import { h, mount } from '../../lib/dom.js';
-import { createSession, getSession, endSession, execute } from '../../api/groupSessions.js';
+import { createSession, getSession, endSession, endSessionKeepalive, execute } from '../../api/groupSessions.js';
 import { listTemplates, getTemplate, createTemplate, updateTemplate, rollbackTemplate, deleteTemplate } from '../../api/templates.js';
 import { listGroups } from '../../api/groups.js';
 import { artifactBlob, downloadArtifact } from '../../api/artifacts.js';
@@ -22,7 +22,7 @@ const RES_TEXT = { ok: '成功', failed: '失败', timeout: '超时', skipped: '
 const DEFAULT_SETTINGS = { concurrency: 10, normalize: true, failPolicy: 'isolate', stepTimeoutSec: 10 };
 
 export function stepSummary(s) {
-  const p = (v) => (v == null ? '?' : Number(v).toFixed(2));
+  const p = (v) => (v == null ? '?' : String(Math.round(Number(v) * 10000) / 10000)); // 和实际发送的一致：最多 4 位小数
   switch (s.type) {
     case 'tap': return `点击 (${p(s.x)}, ${p(s.y)})`;
     case 'longPress': return `长按 (${p(s.x)}, ${p(s.y)}) ${s.durationMs || 800}ms`;
@@ -148,7 +148,9 @@ export function GroupControl(el, { query }) {
         const bad = rs.filter(([, r]) => r.status !== 'ok');
         return h('div.sync-row',
           h('span.mono', `#${e.seq}`), h('span.grow', stepSummary(e.action)),
-          h('span', e.done ? `${rs.length - bad.length}/${rs.length} 成功${e.elapsedMs ? ` · ${e.elapsedMs}ms` : ''}` : `执行中 ${rs.length}…`),
+          e.error
+            ? h('span.text-fail', `没执行：${e.error}`)
+            : h('span', e.done ? `${rs.length - bad.length}/${rs.length} 成功${e.elapsedMs ? ` · ${e.elapsedMs}ms` : ''}` : `执行中 ${rs.length}…`),
           bad.length ? h('span.text-fail', { title: bad.map(([id, r]) => `${devName(id)}：${r.message || RES_TEXT[r.status]}`).join('\n') }, `失败：${bad.map(([id]) => devName(id)).join('、')}`) : null);
       }));
     };
@@ -169,7 +171,11 @@ export function GroupControl(el, { query }) {
         let m; try { m = JSON.parse(ev.data); } catch { return; }
         const e = st.syncLog.find((x) => x.seq === m.seq);
         if (!e) return;
-        if (m.done) { e.done = true; e.elapsedMs = m.elapsedMs; }
+        if (m.done) {
+          e.done = true; e.elapsedMs = m.elapsedMs;
+          // 动作校验失败：{seq, status:'failed', message, done:true}，不带 deviceId
+          if (!m.deviceId && m.status && m.status !== 'ok') { e.error = m.message || '执行失败'; toast(`同步动作没执行：${e.error}`, 'warn'); }
+        }
         else if (m.deviceId) e.results[m.deviceId] = { status: m.status, message: m.message };
         syncLogBox?._render();
       },
@@ -393,12 +399,14 @@ export function GroupControl(el, { query }) {
     const ids = [...st.selected];
     try {
       const sess = await createSession(ids, st.master, st.settings);
+      if (destroyed) { endSession(sess.id).catch(() => {}); return; } // 建会话途中已离开页面：马上结束，释放群控租约
       if (sess.rejected?.length) toast(`${sess.rejected.length} 台拿不到租约，已跳过：${sess.rejected.map((r) => `${devName(r.deviceId)}（${r.message}）`).join('；')}`, 'warn', 10000);
       setSession(sess);
       toast(`群控已开始：${sess.active} 台`, 'ok');
     } catch (e) { toastError(e); }
   }
   function setSession(sess) {
+    if (destroyed) return;
     const first = !st.session;
     st.session = sess;
     if (sess.status === 'ended') {
@@ -457,8 +465,15 @@ export function GroupControl(el, { query }) {
   loadDevices();
   if (query.get('mode') === 'template') setTimeout(templateDialog, 300);
 
+  // 关标签页 / 刷新：用 keepalive 请求结束会话，不只靠租约过期兜底
+  const onUnload = () => { if (st.session) endSessionKeepalive(st.session.id); };
+  window.addEventListener('pagehide', onUnload);
+  // 断网恢复：重新拉设备和会话
+  disposers.push(on('net', (online) => { if (online && !destroyed) { loadDevices(); refreshSession(); } }));
+
   return () => {
     destroyed = true;
+    window.removeEventListener('pagehide', onUnload);
     clearTimeout(pollTimer); clearTimeout(stepTimer);
     disposers.forEach((f) => f());
     screen?.close();

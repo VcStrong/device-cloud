@@ -1,6 +1,7 @@
 import { h, mount } from '../../lib/dom.js';
 import { go } from '../../lib/router.js';
 import { session } from '../../lib/session.js';
+import { on } from '../../lib/bus.js';
 import { ReservationsTab, LeasesTab } from './leases.js';
 import { ApksTab } from './apks.js';
 import { UsersTab, TokensTab } from './users.js';
@@ -29,5 +30,13 @@ export function Settings(el, { params }) {
     mount(body, h('div.state.state-error', h('div.state-icon', '!'), h('p', '需要管理员权限')));
     return undefined;
   }
-  return tab.view(body, { go });
+  // 断网恢复后自动重新加载当前 Tab（REQ-020）
+  let cleanup = tab.view(body, { go });
+  const off = on('net', (online) => {
+    if (!online) return;
+    if (typeof cleanup === 'function') cleanup();
+    mount(body);
+    cleanup = tab.view(body, { go });
+  });
+  return () => { off(); if (typeof cleanup === 'function') cleanup(); };
 }

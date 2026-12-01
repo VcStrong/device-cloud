@@ -19,6 +19,15 @@ import { actionBar } from './actions.js';
 import { fetchAllDevices } from '../devices/DeviceWall.js';
 
 const RENEW_MS = 60_000;
+
+/** 本标签页申请的租约 ID（sessionStorage：刷新本页还在，别的标签页看不到） */
+const tabLeases = {
+  _get() { try { return new Set(JSON.parse(sessionStorage.getItem('dc.tabLeases') || '[]')); } catch { return new Set(); } },
+  _set(v) { sessionStorage.setItem('dc.tabLeases', JSON.stringify([...v].slice(-50))); },
+  has(id) { return this._get().has(id); },
+  add(id) { const v = this._get(); v.add(id); this._set(v); },
+  delete(id) { const v = this._get(); v.delete(id); this._set(v); },
+};
 const KEYMAP = { Enter: 'enter', Backspace: 'delete', Escape: 'back', Home: 'home', ArrowUp: 'dpadUp', ArrowDown: 'dpadDown', ArrowLeft: 'dpadLeft', ArrowRight: 'dpadRight', Tab: 'tab', Delete: 'forwardDelete' };
 
 /** 单机远程控制（REQ-006 / REQ-008～REQ-011） */
@@ -60,18 +69,28 @@ export function RemoteControl(el, { params, setTitle }) {
   // ---------- 拿租约 ----------
   async function open() {
     mount(center, loadingView('正在打开设备…'));
+    let acquired = null;
     try {
       ctx.device = await getDevice(deviceId);
+      if (destroyed) return;
       setTitle?.(`远程控制 · ${deviceLabel(ctx.device)}`);
       headTitle.textContent = deviceLabel(ctx.device);
-      // 已经持有这台的租约（刷新页面 / 预约生成的）就直接用
+      // 只沿用自己在这台设备上的「远程控制」租约（刷新页面 / 另一个标签页 / 预约生成的）；
+      // 群控、批量安装的租约不沿用，按普通申请走，由服务端返回 40901 原因
       const mine = (await listLeases({ mine: true, deviceId })) || [];
-      let l = mine.find((x) => x.deviceId === deviceId && !x.releasedAt);
+      if (destroyed) return;
+      let l = mine.find((x) => x.deviceId === deviceId && !x.releasedAt && x.purpose === 'manual');
       if (!l) {
         const res = await acquire([deviceId], 'manual', 'all');
         l = res?.granted?.[0];
         if (!l) throw Object.assign(new Error(res?.rejected?.[0]?.message || '申请设备失败'), { code: res?.rejected?.[0]?.code });
-        l._acquiredHere = true;
+        acquired = l;
+        tabLeases.add(l.id); // 记在本标签页名下，离开时才由本页释放
+      }
+      if (destroyed) {
+        // 申请过程中已经离开页面：本页刚申请的租约马上还回去，不留续期定时器和 WS
+        if (acquired) { tabLeases.delete(acquired.id); release(acquired.id).catch(() => {}); }
+        return;
       }
       setLease(l);
       start();
@@ -306,6 +325,7 @@ export function RemoteControl(el, { params, setTitle }) {
     if (!ctx.leaseId) return;
     try {
       await release(ctx.leaseId);
+      tabLeases.delete(ctx.leaseId);
       ctx.leaseId = 0;
       toast('已释放设备', 'ok');
     } catch (e) { toastError(e); }
@@ -348,8 +368,10 @@ export function RemoteControl(el, { params, setTitle }) {
     clearInterval(recTimer);
     disposers.forEach((f) => f());
     stopStreams();
-    // 站内离开：本页申请的手工租约直接释放；预约生成的保留（到期或不续期自然释放）
-    if (ctx.leaseId && !leaseLost && ctx.lease?.purpose === 'manual' && !ctx.lease?.reservationId) {
+    // 站内离开：只释放本标签页自己申请的手工租约；沿用来的（另一个标签页 / 预约生成的）不动，
+    // 交给原来的页面或到期自然释放，避免把同一用户另一个标签页里的会话踢掉
+    if (ctx.leaseId && !leaseLost && tabLeases.has(ctx.leaseId) && !ctx.lease?.reservationId) {
+      tabLeases.delete(ctx.leaseId);
       release(ctx.leaseId).catch(() => {});
     }
   };

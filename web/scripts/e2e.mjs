@@ -136,6 +136,9 @@ try {
   const rows = await page.$$eval('tbody tr', (trs) => trs.map((t) => t.textContent));
   check('按操作筛选审计', rows.length > 0 && rows.every((r) => r.includes('auth.login')), `${rows.length} 行`);
   await shot('08-audit');
+  const [dl] = await Promise.all([page.waitForEvent('download'), page.click('text=导出 CSV')]);
+  const csv = fs.readFileSync(await dl.path(), 'utf8');
+  check('审计导出 CSV（按当前筛选）', dl.suggestedFilename() === 'audit-logs.csv' && csv.includes('auth.login'), `${csv.split('\n').length} 行`);
 
   // ---------------- 401 失效跳登录 ----------------
   await page.evaluate(() => localStorage.setItem('dc.token', 'invalid'));
@@ -147,7 +150,7 @@ try {
   await page.fill('input[name=username]', 'member1');
   await page.fill('input[name=password]', 'Member#2026x');
   await page.click('button[type=submit]');
-  await page.waitForURL(/#\/reports/);
+  await page.waitForFunction(() => location.hash.startsWith('#/reports'), null, { timeout: 10000 });
   await page.goto(BASE + '/#/settings/audit');
   await page.waitForSelector('.state-error');
   check('member 打开审计页提示需要管理员权限', (await page.textContent('.state-error')).includes('需要管理员权限'));
@@ -195,6 +198,7 @@ const devices = [
 ];
 const env = (data, code = 0, message = 'ok') => ({ status: code === 0 ? 200 : Math.floor(code / 100), contentType: 'application/json', body: JSON.stringify({ code, message, data }) });
 let myLease = null;
+let t0 = 0;
 const groupSession = {
   id: 5, masterDeviceId: 1, settings: { concurrency: 10, normalize: true, failPolicy: 'isolate', stepTimeoutSec: 10 }, status: 'active', createdBy: 'admin',
   devices: [{ deviceId: 1, label: 'Google Pixel 7', leaseId: 201, active: true, master: true }, { deviceId: 5, label: 'Redmi K60', leaseId: 202, active: true, master: false }, { deviceId: 8, label: 'OPPO Find X7', leaseId: 203, active: false, kicked: '第 3 步超时', master: false }],
@@ -220,10 +224,18 @@ const runReport = {
     { id: 4, deviceId: 3, deviceLabel: 'OPPO R11', model: 'OPPO R11', osVersion: '8.1', attempt: 1, latest: true, status: 'blocked', message: '设备离线超过 60 秒，任务项标为阻塞', artifactsExpired: true, artifacts: [] },
   ],
 };
-await mock.route('**/api/v1/**', async (route) => {
+const calls = []; // {t, m, p, body}
+const flags = { delayAcquire: 0, delayGroup: 0, emptyRuns: false, resvTries: 0 };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const callsSince = (t, re) => calls.filter((c) => c.t >= t && re.test(`${c.m} ${c.p}`));
+let templatePut = null;
+await ctx.route('**/api/v1/**', async (route) => {
   const u = new URL(route.request().url());
   const p = u.pathname.replace('/api/v1', '');
   const m = route.request().method();
+  let body = null;
+  try { body = route.request().postDataJSON(); } catch { /* multipart / 空 */ }
+  calls.push({ t: Date.now(), m, p, body });
   if (p === '/auth/me') return route.fulfill(env({ id: 1, username: 'admin', role: 'admin' }));
   if (p === '/devices') {
     let list = devices;
@@ -240,18 +252,32 @@ await mock.route('**/api/v1/**', async (route) => {
   if (p.match(/^\/devices\/\d+\/perf$/)) return route.fulfill(env(Array.from({ length: 60 }, (_, i) => ({ at: iso(now - (60 - i) * 10e3), cpu: 30 + 15 * Math.sin(i / 5), mem: 52 + i / 10, battery: 82, temp: 34 + Math.sin(i / 9) }))));
   if (p === '/groups') return route.fulfill(env([{ id: 1, name: '兼容性回归组', deviceCount: 5 }]));
   if (p === '/leases' && m === 'GET') return route.fulfill(env(myLease ? [myLease] : []));
+  if ((mm = p.match(/^\/devices\/(\d+)\/screenshot$/))) return route.fulfill(env({ id: 310, kind: 'screenshot', name: `screenshot-${mm[1]}.png`, size: 120000 }));
+  if (p.match(/^\/devices\/\d+\/recordings$/)) {
+    return route.fulfill(env(body?.action === 'start' ? { recording: true, startedAt: iso(Date.now()), maxSeconds: 600 } : { recording: false, artifact: { id: 311, kind: 'video', name: 'record.mp4', size: 3e6 } }));
+  }
   if (p === '/leases' && m === 'POST') {
+    if (flags.delayAcquire) await sleep(flags.delayAcquire);
     const b = route.request().postDataJSON();
     if (b.deviceIds[0] === 2) return route.fulfill(env({ granted: [], rejected: [{ deviceId: 2, code: 40901, message: '设备正被 alice 使用（远程控制）' }] }, 40901, '设备正被 alice 使用（远程控制）'));
     myLease = { id: 77, deviceId: b.deviceIds[0], holder: 'admin', purpose: 'manual', expiresAt: iso(Date.now() + 30 * 60e3) };
     return route.fulfill(env({ granted: [myLease], rejected: [] }));
   }
   if (p.match(/^\/leases\/\d+$/)) return route.fulfill(env(myLease));
+  if (p === '/reservations' && m === 'POST') {
+    if (flags.resvTries++ === 0) return route.fulfill(env(null, 40903, '和 alice 2026-12-02 10:00~11:00 的预约重叠'));
+    return route.fulfill(env({ id: 9, deviceId: body.deviceId, startAt: body.startAt, endAt: body.endAt, status: 'pending' }));
+  }
   if (p === '/reservations') return route.fulfill(env([]));
-  if (p === '/group-sessions' && m === 'POST') return route.fulfill(env(groupSession));
+  if (p === '/group-sessions' && m === 'POST') { if (flags.delayGroup) await sleep(flags.delayGroup); return route.fulfill(env(groupSession)); }
   if (p.match(/^\/group-sessions\/\d+$/)) return route.fulfill(env(groupSession));
+  if (p === '/templates/1' && m === 'GET') return route.fulfill(env({ id: 1, name: '商城下单回归', currentVersion: 3, version: 3, steps, settings: groupSession.settings,
+    versions: [1, 2, 3].map((v) => ({ version: v, name: '商城下单回归', createdBy: 'admin', createdAt: iso(now - (4 - v) * 3600e3) })) }));
+  if (p === '/templates/1' && m === 'PUT') { templatePut = body; return route.fulfill(env({ id: 1, name: '商城下单回归', currentVersion: 4, version: 4, steps })); }
   if (p === '/templates') return route.fulfill(env([{ id: 1, name: '商城下单回归', currentVersion: 3, updatedAt: iso(now - 3600e3) }]));
   if ((mm = p.match(/^\/artifacts\/(\d+)$/))) return route.fulfill({ status: 200, contentType: 'image/jpeg', body: jpgs[Number(mm[1]) % jpgs.length] });
+  if (p === '/runs' && flags.emptyRuns) return route.fulfill(env({ items: [], total: 0, page: 1, pageSize: 20 }));
+  if (p === '/runs/126') return route.fulfill(env({ ...runReport, id: 126, jobName: '首页性能', status: 'running', finishedAt: null }));
   if (p === '/runs') return route.fulfill(env({ items: [
     { id: 128, jobId: 3, jobName: '支付流程回归', trigger: 'ci', buildNo: '128', status: 'failed', queuedAt: iso(now - 20 * 60e3) },
     { id: 127, jobId: 4, jobName: '登录兼容性', trigger: 'manual', status: 'passed', queuedAt: iso(now - 2 * 3600e3) },
@@ -264,8 +290,30 @@ await mock.route('**/api/v1/**', async (route) => {
 const sentControl = [];
 let eventsWs = null;
 let eventsConnects = 0;
-await mock.routeWebSocket(/\/ws\//, (ws) => {
+const videoConnects = {}; // deviceId → [时间戳]
+const video8Msgs = [];
+await ctx.routeWebSocket(/\/ws\//, (ws) => {
   const u = new URL(ws.url());
+  const vm = u.pathname.match(/^\/ws\/devices\/(\d+)\/video$/);
+  if (vm) (videoConnects[vm[1]] ||= []).push(Date.now());
+  if (vm && vm[1] === '5') {
+    // 设备掉线：第一次给一帧然后 offline + 4409；之后每次都先 accept 再立刻 4409（服务端的真实行为）
+    if (videoConnects[5].length === 1) {
+      ws.send(JSON.stringify({ type: 'codec', codec: 'h264', width: 1080, height: 2400, quality: 'high' }));
+      ws.send(JSON.stringify({ type: 'mode', mode: 'snapshot', fps: 2 }));
+      ws.send(jpgs[1]);
+      setTimeout(() => { try { ws.send(JSON.stringify({ type: 'offline', reason: '设备已断开' })); ws.close({ code: 4409, reason: '设备离线' }); } catch { /* closed */ } }, 600);
+    } else setTimeout(() => { try { ws.close({ code: 4409, reason: '设备离线' }); } catch { /* closed */ } }, 50);
+    return;
+  }
+  if (vm && vm[1] === '8') {
+    // 弱网：实时模式，pong 延迟 450ms（RTT > 300ms）
+    ws.send(JSON.stringify({ type: 'codec', codec: 'h264', width: 1080, height: 2400, quality: 'high' }));
+    ws.send(JSON.stringify({ type: 'mode', mode: 'live', quality: 'high' }));
+    ws.send(jpgs[2]);
+    ws.onMessage((m) => { const j = JSON.parse(m); video8Msgs.push(j); if (j.type === 'ping') setTimeout(() => { try { ws.send(JSON.stringify({ type: 'pong', t: j.t })); } catch { /* closed */ } }, 450); });
+    return;
+  }
   if (u.pathname === '/ws/events') { eventsWs = ws; eventsConnects++; ws.send(JSON.stringify({ type: 'hello', data: {}, at: iso(Date.now()) })); return; }
   if (u.pathname.endsWith('/video')) {
     ws.send(JSON.stringify({ type: 'codec', codec: 'h264', format: 'annexb', width: 1080, height: 2400, orientation: 0, quality: 'high' }));
@@ -288,7 +336,9 @@ await mock.routeWebSocket(/\/ws\//, (ws) => {
     return;
   }
   if (u.pathname.startsWith('/ws/group-sessions/')) {
-    ws.onMessage((m) => { const j = JSON.parse(m); for (const d of [1, 5]) ws.send(JSON.stringify({ seq: j.seq, deviceId: d, status: 'ok' })); ws.send(JSON.stringify({ seq: j.seq, done: true, elapsedMs: 182, devices: 2 })); });
+    ws.onMessage((m) => { const j = JSON.parse(m);
+      if (j.action?.type === 'key') { ws.send(JSON.stringify({ seq: j.seq, status: 'failed', message: '按键不支持', done: true })); return; }
+      for (const d of [1, 5]) ws.send(JSON.stringify({ seq: j.seq, deviceId: d, status: 'ok' })); ws.send(JSON.stringify({ seq: j.seq, done: true, elapsedMs: 182, devices: 2 })); });
   }
 });
 
@@ -328,8 +378,30 @@ try {
   await mock.waitForSelector('.net-banner[hidden]', { state: 'attached', timeout: 8000 });
   check('WS 指数退避自动重连后提示消失', eventsConnects > before);
 
-  // 远程控制：别人占用（REQ-006）
-  await mock.goto(BASE + '/#/remote/2');
+  // 预约（REQ-007）：开始时间早于现在拦下；重叠 40903；成功
+  await mock.goto(BASE + '/#/devices');
+  await mock.waitForSelector('.device-card[data-id="1"]');
+  await mock.click('.device-card[data-id="1"] button[aria-label=预约]');
+  await mock.waitForSelector('.modal >> text=预约设备');
+  const toLocal = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
+  await mock.fill('.modal input[type=datetime-local] >> nth=0', toLocal(new Date(Date.now() - 3600e3)));
+  await mock.fill('.modal input[type=datetime-local] >> nth=1', toLocal(new Date(Date.now())));
+  await mock.click('.modal .btn-primary');
+  check('预约：开始时间早于现在被拦下', (await mock.textContent('.modal .form-err')).includes('开始时间不能早于现在'));
+  const st0 = new Date(Date.now() + 86400e3);
+  await mock.fill('.modal input[type=datetime-local] >> nth=0', toLocal(st0));
+  await mock.fill('.modal input[type=datetime-local] >> nth=1', toLocal(new Date(st0.getTime() + 3600e3)));
+  await mock.click('.modal .btn-primary');
+  await mock.waitForFunction(() => document.querySelector('.modal .form-err')?.textContent.includes('重叠'));
+  check('预约：时间段重叠提示（40903）', true);
+  await shotM('12a-reserve-conflict');
+  await mock.click('.modal .btn-primary');
+  await mock.waitForSelector('.toast >> text=预约成功');
+  check('预约成功', (await mock.$('.modal')) === null);
+
+  // 远程控制：别人占用（REQ-006）——从设备墙点卡片进去，由远程控制页申请租约拿到 40901
+  await mock.click('.device-card[data-id="2"] .card-body');
+  await mock.waitForURL(/#\/remote\/2/);
   await mock.waitForSelector('.state-error');
   check('设备被占用时提示「设备正被 xxx 使用（用途）」', (await mock.textContent('.state-error')).includes('设备正被 alice 使用（远程控制）'));
   check('admin 看到强制释放按钮', !!(await mock.$('text=强制释放（管理员）')));
@@ -375,6 +447,90 @@ try {
   await shotM('16-remote-apps-confirm');
   await mock.keyboard.press('Escape');
 
+  // 截图 / 录屏（REQ-010）
+  const [shotDl] = await Promise.all([mock.waitForEvent('download'), mock.click('.rc-toolbar >> text=截图')]);
+  check('截图：下载 PNG 并存证据', shotDl.suggestedFilename().endsWith('.png') && calls.some((c) => c.m === 'POST' && /\/screenshot$/.test(c.p)), shotDl.suggestedFilename());
+  await mock.click('.rc-toolbar >> text=录屏');
+  await mock.waitForSelector('.rec-label:not([hidden])');
+  await mock.waitForTimeout(1200);
+  check('录屏中显示计时（最长 10 分钟）', /● 00:0\d \/ 10:00/.test(await mock.textContent('.rec-label')), await mock.textContent('.rec-label'));
+  await mock.click('.rc-toolbar >> text=停止录屏');
+  await mock.waitForSelector('.toast >> text=下载 MP4');
+  const [recDl] = await Promise.all([mock.waitForEvent('download'), mock.click('.toast >> text=下载 MP4')]);
+  check('停止录屏后能下载 MP4', recDl.suggestedFilename() === 'record.mp4');
+  check('本标签页申请的租约记在 sessionStorage', (await mock.evaluate(() => sessionStorage.getItem('dc.tabLeases'))).includes('77'));
+  t0 = Date.now();
+  await mock.goto(BASE + '/#/devices');
+  await mock.waitForTimeout(500);
+  check('离开远程控制页释放本页申请的租约', callsSince(t0, /^DELETE \/leases\/77$/).length === 1);
+
+  // 另一个标签页 / 预约生成的手工租约：沿用，但离开时不释放
+  myLease = { id: 78, deviceId: 1, holder: 'admin', purpose: 'manual', expiresAt: iso(Date.now() + 20 * 60e3) };
+  t0 = Date.now();
+  await mock.goto(BASE + '/#/remote/1');
+  await mock.waitForSelector('.screen-canvas');
+  await mock.waitForTimeout(300);
+  await mock.goto(BASE + '/#/devices');
+  await mock.waitForTimeout(500);
+  check('沿用别的标签页的手工租约：不重新申请、离开也不释放', callsSince(t0, /^POST \/leases$/).length === 0 && callsSince(t0, /^DELETE \/leases\/78$/).length === 0);
+  // 群控租约不沿用：按普通申请走
+  myLease = { id: 79, deviceId: 1, holder: 'admin', purpose: 'group', expiresAt: iso(Date.now() + 20 * 60e3) };
+  t0 = Date.now();
+  await mock.goto(BASE + '/#/remote/1');
+  await mock.waitForSelector('.screen-canvas');
+  check('不沿用群控（group）租约', callsSince(t0, /^POST \/leases$/).length === 1);
+  await mock.goto(BASE + '/#/devices');
+  await mock.waitForTimeout(300);
+
+  // 申请租约途中离开页面：拿到的租约马上释放，不开 WS、不续期
+  myLease = null;
+  flags.delayAcquire = 1500;
+  t0 = Date.now();
+  await mock.goto(BASE + '/#/remote/1');
+  await mock.waitForTimeout(200);
+  await mock.goto(BASE + '/#/devices');
+  await mock.waitForTimeout(2500);
+  flags.delayAcquire = 0;
+  const v1 = (videoConnects[1] || []).filter((t) => t >= t0);
+  check('申请途中离开：租约立即释放、不开视频 WS', callsSince(t0, /^DELETE \/leases\/77$/).length === 1 && v1.length === 0, `video=${v1.length}`);
+
+  // 掉线：保持最后一帧 + 遮罩「离线 · 最后一帧」，服务端 accept 后 4409 也按 1s→2s→4s 指数退避（REQ-008）
+  myLease = null;
+  await mock.goto(BASE + '/#/remote/5');
+  await mock.waitForSelector('.screen-canvas');
+  await mock.waitForTimeout(9000);
+  const v5 = videoConnects[5] || [];
+  const gaps = v5.slice(1).map((t, i) => t - v5[i]);
+  const ov = await mock.textContent('.screen-overlay');
+  check('掉线后遮罩「离线 · 最后一帧」并保留画面', ov.includes('离线 · 最后一帧') && (await mock.$eval('.screen-canvas', (c) => c.width)) > 0, ov);
+  // 首次连接为了显示「最后一帧」先保持 600ms 才发 4409，所以第一个间隔约 1.6s；
+  // 之后两次才是纯退避 2s / 4s。断言按 1s→2s→4s 的真实退避，容忍首帧的 600ms。
+  check('accept 后被 4409 拒绝也按指数退避重连（间隔递增）', gaps.length >= 3 && gaps[0] >= 1200 && gaps[1] >= 1800 && gaps[2] >= 3600 && gaps[2] > gaps[1] * 1.6, gaps.map((g) => Math.round(g / 100) / 10 + 's').join(' → '));
+  await shotM('13b-remote-offline');
+
+  // 弱网：RTT > 300ms 持续 2 秒自动降画质，页面显示当前模式（REQ-008）
+  await mock.goto(BASE + '/#/remote/8');
+  await mock.waitForSelector('.screen-canvas');
+  await mock.waitForFunction(() => document.querySelector('.screen-badge')?.textContent.includes('标清'), null, { timeout: 8000 }).catch(() => {});
+  check('弱网自动降码率：发送 quality=medium 并显示「标清」', video8Msgs.some((x) => x.type === 'quality' && x.quality === 'medium') && (await mock.textContent('.screen-badge')).includes('标清'), await mock.textContent('.screen-badge'));
+  await shotM('13c-remote-degrade');
+  await mock.goto(BASE + '/#/devices');
+
+  // 不支持 WebCodecs：自动快照 + 提示（REQ-008）
+  const nowc = await ctx.newPage();
+  await nowc.addInitScript(() => { delete window.VideoDecoder; delete window.EncodedVideoChunk; });
+  myLease = null;
+  await nowc.goto(BASE + '/#/remote/1');
+  await nowc.waitForSelector('.screen-canvas');
+  await nowc.waitForTimeout(800);
+  check('不支持 WebCodecs 时用快照模式并提示用新版 Chrome / Edge', (await nowc.textContent('.toasts')).includes('建议用新版 Chrome / Edge') && (await nowc.textContent('.screen-badge')).includes('快照模式'));
+  const vq = await nowc.evaluate(() => performance.getEntriesByType('resource').length); // 占位，保持页面活着到截图
+  await nowc.screenshot({ path: path.join(OUT, '13d-remote-no-webcodecs.png') });
+  await nowc.goto(BASE + '/#/devices');
+  await nowc.waitForTimeout(300);
+  await nowc.close();
+  void vq;
+
   // 群控（REQ-013）
   await mock.goto(BASE + '/#/groupctl?devices=1,5,8');
   await mock.waitForSelector('.gc-dev');
@@ -388,6 +544,18 @@ try {
   check('踢出的设备标红', !!(await mock.$('.gc-dev.kicked')));
   check('执行完显示每台每步结果 + 最后一张截图', (await mock.$$('.result-table tbody tr')).length === 3 && (await mock.$$('.res-timeout')).length === 1);
   await shotM('17-groupctl-sync');
+  await mock.click('.action-panel >> text=按键');
+  await mock.click('.modal button[type=submit]');
+  await mock.waitForFunction(() => document.querySelector('.sync-log')?.textContent.includes('没执行'));
+  check('同步动作校验失败时显示服务端原因', (await mock.textContent('.sync-log')).includes('没执行：按键不支持'));
+  // 模板回滚（REQ-014）
+  await mock.click('button:text-is("加载模板")');
+  await mock.click('.modal >> text=历史版本');
+  await mock.click('.modal tr:has-text("v2") >> text=回滚到此版');
+  await mock.click('.modal .btn-primary >> text=确定');
+  await mock.waitForSelector('.toast >> text=已回滚');
+  check('模板回滚：PUT 带 rollbackTo，生成新版本', templatePut?.rollbackTo === 2, JSON.stringify(templatePut).slice(0, 60));
+  await mock.keyboard.press('Escape');
   await mock.click('.seg-btn >> text=编排模式');
   await mock.waitForSelector('.gc-screen .screen-canvas');
   await mock.waitForTimeout(500);
@@ -402,6 +570,37 @@ try {
   check('执行前二次确认「将在 N 台设备上执行 M 步」', confirmText.includes('将在 2 台设备上执行 2 步'), confirmText);
   await shotM('18-groupctl-confirm');
   await mock.keyboard.press('Escape');
+  t0 = Date.now();
+  await mock.goto(BASE + '/#/devices');
+  await mock.waitForTimeout(400);
+  check('离开群控页释放所有群控租约（DELETE 会话）', callsSince(t0, /^DELETE \/group-sessions\/5$/).length === 1);
+
+  // 建会话途中离开页面：返回后马上结束会话
+  flags.delayGroup = 1500;
+  await mock.goto(BASE + '/#/groupctl?devices=1,5');
+  await mock.waitForSelector('.gc-bottom >> text=开始群控');
+  await mock.click('.gc-bottom >> text=开始群控');
+  t0 = Date.now();
+  await mock.waitForTimeout(200);
+  await mock.goto(BASE + '/#/devices');
+  await mock.waitForTimeout(2500);
+  flags.delayGroup = 0;
+  check('建群控会话途中离开：会话返回后立即结束', callsSince(t0, /^DELETE \/group-sessions\/5$/).length === 1);
+
+  // 设置页断网恢复自动刷新（REQ-020）
+  await mock.goto(BASE + '/#/settings/leases');
+  await mock.waitForSelector('.tab-page .state, .tab-page table');
+  // 重新加载设置页，确保 eventsWs 指向当前这条连接（多次导航后旧变量会失效）
+  await mock.reload();
+  await mock.waitForSelector('.tab-page .state, .tab-page table');
+  await mock.waitForTimeout(600);
+  t0 = Date.now();
+  const connBefore = eventsConnects;
+  await eventsWs.close({ code: 4000, reason: 'gone' });
+  await mock.waitForSelector('.net-banner:not([hidden])', { timeout: 5000 });
+  await mock.waitForSelector('.net-banner[hidden]', { state: 'attached', timeout: 8000 });
+  await mock.waitForTimeout(500);
+  check('设置页断网恢复后自动重新加载', callsSince(t0, /^GET \/leases$/).length >= 1, `connects ${connBefore}→${eventsConnects}`);
 
   // 报告（REQ-017）
   await mock.goto(BASE + '/#/reports?runId=128');
@@ -415,6 +614,18 @@ try {
   const fl = await mock.textContent('.fail-list');
   check('点红格子打开那台设备的失败明细（含失败时间、证据下载）', fl.includes('vivo X90') && fl.includes('失败时间') && fl.includes('录屏'));
   await shotM('20-report-cell');
+  t0 = Date.now();
+  await mock.goto(BASE + '/#/reports?runId=126');
+  await mock.waitForSelector('.report-head');
+  await mock.waitForTimeout(5800);
+  check('Run 执行中报告每 5 秒刷新', callsSince(t0, /^GET \/runs\/126$/).length >= 2, `${callsSince(t0, /^GET \/runs\/126$/).length} 次`);
+  flags.emptyRuns = true;
+  await mock.goto(BASE + '/#/devices');
+  await mock.goto(BASE + '/#/reports');
+  await mock.waitForSelector('.report-detail .state-empty');
+  check('没有 Run 时显示空态', (await mock.textContent('.report-detail')).includes('还没有测试记录，去自动化页新建任务'));
+  await shotM('21-report-empty');
+  flags.emptyRuns = false;
 } catch (e) {
   check('模拟设备页面流程', false, e.message);
   await shotM('zz-mock-failure');

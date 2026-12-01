@@ -21,6 +21,8 @@ export async function reserveDialog(d, onDone) {
       err.textContent = '';
       const s = new Date(start.value), e = new Date(end.value);
       const mins = (e - s) / 60000;
+      if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) { err.textContent = '请选择开始和结束时间'; return; }
+      if (s.getTime() < Date.now() - 60e3) { err.textContent = '开始时间不能早于现在'; return; }
       if (!(mins >= 15)) { err.textContent = '预约时长最短 15 分钟'; return; }
       if (mins > 480) { err.textContent = '预约时长最长 8 小时'; return; }
       if (s - Date.now() > 7 * 86400e3) { err.textContent = '最多提前 7 天预约'; return; }

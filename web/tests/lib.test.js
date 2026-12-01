@@ -1,13 +1,13 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { splitNalus, nalType, codecFromSps, concat } from '../src/lib/h264.js';
 import { contentRect, toNormalized, round4 } from '../src/lib/coords.js';
-import { backoffDelay } from '../src/lib/ws.js';
+import { backoffDelay, ReconnectingWS } from '../src/lib/ws.js';
 import { parseHash, matchRoute } from '../src/lib/router.js';
 import { fmtRemain, fmtDuration, fmtSize, fmtTime } from '../src/lib/format.js';
 import { unwrap, buildUrl, friendlyMessage, ApiError } from '../src/api/http.js';
 import { session } from '../src/lib/session.js';
 import { unavailableReason } from '../src/lib/devices.js';
-import { ControlChannel } from '../src/lib/control.js';
+import { ControlChannel, MAX_PENDING } from '../src/lib/control.js';
 import { h } from '../src/lib/dom.js';
 
 describe('h264', () => {
@@ -129,14 +129,16 @@ describe('control channel', () => {
     const p1 = ch.send({ type: 'tap', x: 0.1, y: 0.2 });
     const p2 = ch.send({ type: 'text', text: '测试 123' });
     expect(ws.sent).toHaveLength(0);
-    ws.open = true; ws.opts.onOpen();
+    ws.open = true; ws.opts.onOpen?.();
+    expect(ws.sent).toHaveLength(0); // TCP 连上还不算，等首条消息
+    ws.opts.onReady();
     expect(ws.sent.map((m) => m.seq)).toEqual([1, 2]);
     ws.opts.onMessage({ data: JSON.stringify({ ack: 1, ok: true }) });
     await expect(p1).resolves.toMatchObject({ ok: true });
     // 断线重连：只重放没 ACK 的 seq=2，idem 不变
     const idem2 = ws.sent[1].idem;
     ws.sent = [];
-    ws.opts.onOpen();
+    ws.opts.onReady();
     expect(ws.sent).toEqual([{ seq: 2, idem: idem2, type: 'text', text: '测试 123' }]);
     ws.opts.onMessage({ data: JSON.stringify({ ack: 2, ok: true, dup: true }) });
     await expect(p2).resolves.toMatchObject({ dup: true });
@@ -159,5 +161,75 @@ describe('dom', () => {
     expect(el.className).toBe('a b'); expect(el.id).toBe('x'); expect(el.dataset.id).toBe('3');
     expect(el.textContent).toBe('hi1');
     expect(h('tr.').tagName).toBe('TR');
+  });
+});
+
+describe('control channel close / cap', () => {
+  const mk = () => { const ws = { open: false, opts: null, send() {}, close() {} }; return { ws, factory: (p, o) => { ws.opts = o; return ws; } }; };
+  it('close() resolves pending commands with ok:false', async () => {
+    const { factory } = mk();
+    const ch = new ControlChannel(1, { leaseId: () => 1, wsFactory: factory });
+    const p = ch.send({ type: 'clipboard', text: 'x' });
+    ch.close();
+    await expect(p).resolves.toMatchObject({ ok: false });
+    await expect(ch.send({ type: 'key', key: 'home' })).resolves.toMatchObject({ ok: false });
+  });
+  it('caps the offline queue', async () => {
+    const { factory } = mk();
+    const onAckError = vi.fn();
+    const ch = new ControlChannel(1, { leaseId: () => 1, wsFactory: factory, onAckError });
+    for (let i = 0; i < MAX_PENDING; i++) ch.send({ type: 'tap', x: 0, y: 0 });
+    await expect(ch.send({ type: 'tap', x: 0, y: 0 })).resolves.toMatchObject({ ok: false });
+    expect(ch.pending.size).toBe(MAX_PENDING);
+    expect(onAckError).toHaveBeenCalled();
+  });
+});
+
+describe('ReconnectingWS backoff with accept-then-close', () => {
+  // 假 WebSocket：服务端先 accept（onopen）再用 4409 关闭，不发任何消息
+  let sockets;
+  class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 0; sockets.push(this); }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  beforeEach(() => { sockets = []; vi.useFakeTimers(); globalThis.WebSocket = FakeWS; FakeWS.OPEN = 1; });
+  afterEach(() => { vi.useRealTimers(); });
+  it('keeps growing 1s→2s→4s… when every connection is rejected right after open', () => {
+    const delays = [];
+    const ws = new ReconnectingWS('/ws/devices/1/video', { onState: (s, i) => { if (s === 'retrying') delays.push(i.delay); } });
+    for (let n = 0; n < 6; n++) {
+      const s = sockets[sockets.length - 1];
+      s.readyState = 1; s.onopen();
+      s.readyState = 3; s.onclose({ code: 4409, reason: '设备离线' });
+      vi.advanceTimersByTime(delays[delays.length - 1]);
+    }
+    expect(delays).toEqual([1000, 2000, 4000, 8000, 16000, 30000]);
+    ws.close();
+  });
+  it('resets to 1s once a message arrived', () => {
+    const delays = [];
+    const ready = vi.fn();
+    const ws = new ReconnectingWS('/ws/events', { onReady: ready, onState: (s, i) => { if (s === 'retrying') delays.push(i.delay); } });
+    let s = sockets[0];
+    s.onopen(); s.onclose({ code: 1006 });
+    vi.advanceTimersByTime(1000);
+    s = sockets[1];
+    s.onopen(); s.onclose({ code: 1006 });
+    vi.advanceTimersByTime(2000);
+    s = sockets[2];
+    s.onopen(); s.onmessage({ data: '{"type":"hello"}' }); s.onclose({ code: 1006 });
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(delays).toEqual([1000, 2000, 1000]);
+    ws.close();
+  });
+  it('4403 stops without retry', () => {
+    const onFatal = vi.fn();
+    const ws = new ReconnectingWS('/ws/devices/1/control', { onFatal });
+    sockets[0].onopen(); sockets[0].onclose({ code: 4403, reason: '没有租约' });
+    vi.advanceTimersByTime(60000);
+    expect(sockets).toHaveLength(1);
+    expect(onFatal).toHaveBeenCalledWith(4403, '没有租约');
+    ws.close();
   });
 });

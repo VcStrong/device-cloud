@@ -42,6 +42,7 @@ export function GroupsView(el) {
     try { await deleteGroup(g.id); toast('已删除', 'ok'); load(); } catch (e) { toastError(e); }
   }
   const off = on('event:group.changed', load); // 别人改了也马上更新
+  const offNet = on('net', (online) => { if (online) load(); }); // 断网恢复后自动刷新
   load();
-  return off;
+  return () => { off(); offNet(); };
 }

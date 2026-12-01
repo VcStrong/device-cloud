@@ -119,12 +119,19 @@ export function DeviceWall(el, { query }) {
   }
 
   // ---------- 卡片 ----------
+  function dropCard(id) {
+    const c = cards.get(id);
+    if (!c) return;
+    if (c.url) URL.revokeObjectURL(c.url);
+    io.unobserve(c.el);
+    cards.delete(id);
+  }
+
+  // 增量更新：已有卡片原地刷新（保留缩略图，不闪），新设备才建卡片，没了的才移除
   function renderGrid() {
-    // 释放旧的 object URL
-    for (const c of cards.values()) if (c.url) URL.revokeObjectURL(c.url);
-    cards.clear();
-    io.disconnect();
     for (const id of [...selected.keys()]) if (!devices.some((d) => d.id === id)) selected.delete(id);
+    const keep = new Set(devices.map((d) => d.id));
+    for (const id of [...cards.keys()]) if (!keep.has(id)) dropCard(id);
     if (!devices.length) {
       const hasFilter = FILTER_KEYS.some((k) => filter[k]);
       mount(grid, hasFilter
@@ -133,12 +140,19 @@ export function DeviceWall(el, { query }) {
       renderBar();
       return;
     }
-    mount(grid, devices.map((d) => {
-      const c = buildCard(d);
-      cards.set(d.id, c);
-      io.observe(c.el);
+    const els = devices.map((d) => {
+      let c = cards.get(d.id);
+      if (c) fillCard(c, d);
+      else {
+        c = buildCard(d);
+        cards.set(d.id, c);
+        io.observe(c.el);
+      }
       return c.el;
-    }));
+    });
+    // 顺序没变就不动 DOM
+    const cur = [...grid.children];
+    if (cur.length !== els.length || cur.some((el, i) => el !== els[i])) grid.replaceChildren(...els);
     renderBar();
   }
 
@@ -159,6 +173,7 @@ export function DeviceWall(el, { query }) {
   function fillCard(c, d) {
     c.d = d;
     const { el, img, thumbText, check } = c;
+    check.checked = selected.has(d.id);
     el.className = `card device-card st-${d.status}${d.maintenance ? ' st-maintenance' : ''}${selected.has(d.id) ? ' selected' : ''}`;
     let overlay = '';
     if (d.status === 'unauthorized') overlay = '待授权：请在手机上允许 USB 调试';
@@ -182,10 +197,9 @@ export function DeviceWall(el, { query }) {
     if (c.url) { img.src = c.url; img.hidden = false; }
   }
 
+  // 点卡片一律进远程控制页：由那边申请租约，被占用 / 不可用时显示服务端的原因
+  // （40901「设备正被 xxx 使用（用途）」，admin 还能强制释放），不在前端提前拦
   function openDevice(id) {
-    const d = devices.find((x) => x.id === id);
-    const why = unavailableReason(d);
-    if (why && !(d.status === 'running' && heldByMe(d))) { toast(`不能打开：${why}`, 'warn'); return; }
     go(`/remote/${id}`);
   }
 

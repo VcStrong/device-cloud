@@ -33,6 +33,7 @@ export function createScreen(o) {
   const state = {
     mode: hasWebCodecs() ? 'live' : 'snapshot',
     quality: 'high',
+    wantQuality: '', // 用户选了、服务端还没按它下发 codec 的画质
     fps: 2,
     width: 0, height: 0, orientation: 0,
     rtt: 0,
@@ -79,9 +80,13 @@ export function createScreen(o) {
   const ws = new ReconnectingWS(`/ws/devices/${o.deviceId}/video`, {
     query: () => ({ leaseId: o.leaseId(), mode: state.mode, fps: state.mode === 'snapshot' ? state.fps : undefined, quality: state.quality }),
     onOpen() {
+      decoder?.reset(); // 只是 TCP 连上；服务端可能马上用关闭码拒绝，遮罩等首条消息再清
+    },
+    onReady() {
       state.connected = true;
-      decoder?.reset();
       setOverlay(state.hasFrame ? '' : '等待画面…');
+      // 断线重连回来：快照切回实时时服务端会复用编码会话，把用户选的画质再发一次
+      if (state.mode === 'live' && state.wantQuality) ws.send({ type: 'quality', quality: state.wantQuality });
     },
     onState(s, info) {
       if (s === 'retrying') {
@@ -113,7 +118,8 @@ export function createScreen(o) {
         state.width = m.width || state.width;
         state.height = m.height || state.height;
         state.orientation = m.orientation ?? state.orientation;
-        if (m.quality) state.quality = m.quality;
+        // 画质以用户选的为准：服务端回的 codec 和期望不一致时（编码会话还没按新画质重启）不覆盖
+        if (m.quality && (!state.wantQuality || m.quality === state.wantQuality)) { state.quality = m.quality; state.wantQuality = ''; }
         if (m.type === 'rotation') decoder?.reset();
         renderBadge();
         break;
@@ -174,6 +180,7 @@ export function createScreen(o) {
 
   function setQuality(q) {
     state.quality = q;
+    state.wantQuality = q;
     if (state.mode !== 'live') setMode('live');
     else ws.send({ type: 'quality', quality: q });
     renderBadge();
@@ -185,6 +192,8 @@ export function createScreen(o) {
     state.fps = fps;
     decoder?.reset();
     ws.send({ type: 'mode', mode, fps });
+    // 切回实时：服务端复用已有编码会话（不看 mode 消息里的画质），再单独发一次用户选的画质
+    if (mode === 'live') { state.wantQuality = state.quality; ws.send({ type: 'quality', quality: state.quality }); }
     renderBadge();
   }
 
