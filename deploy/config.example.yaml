@@ -1,0 +1,31 @@
+# 复制为项目根目录的 config.yaml（可选，不存在时全部用默认值）
+listen: ":8080"
+public_url: "http://192.168.1.10:8080"   # 报告链接 / CI 回调里用
+data_dir: "data"                          # SQLite、APK 库、证据目录
+web_dist: ""                              # Web 控制台构建产物目录（可选，由 Hub 一起托管）
+timezone: "Asia/Shanghai"                 # cron 用服务器时区
+# tls_cert: ""
+# tls_key: ""
+
+# 首个 admin 推荐用环境变量 DC_ADMIN_USER / DC_ADMIN_PASSWORD 初始化
+# jwt_secret / provider_token 留空会自动生成并保存在数据库
+token_ttl: 12h
+
+adb_path: "adb"
+appium_path: "appium"
+appium_ports: [4723, 4823]
+scrcpy_server: "assets/scrcpy/scrcpy-server-v3.3.3"
+
+embedded_provider: true
+
+lease_ttl: 30m
+lease_max_ttl: 8h
+lease_grace: 60s
+record_max: 10m
+apk_max_bytes: 1073741824
+apk_keep: 50
+artifact_retention: 720h   # 30 天
+audit_retention: 4320h     # 180 天
+max_live_streams: 6
+max_devices_per_provider: 30
+shell_timeout: 30s

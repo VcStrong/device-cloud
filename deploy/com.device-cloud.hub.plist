@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd 常驻：把路径改成实际部署目录后
+     cp deploy/com.device-cloud.hub.plist ~/Library/LaunchAgents/ && launchctl load ~/Library/LaunchAgents/com.device-cloud.hub.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.device-cloud.hub</string>
+  <key>WorkingDirectory</key><string>/opt/device-cloud</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/device-cloud/bin/hub</string>
+    <string>-config</string><string>/opt/device-cloud/config.yaml</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>DC_ADMIN_USER</key><string>admin</string>
+    <key>DC_ADMIN_PASSWORD</key><string>CHANGE_ME</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/opt/device-cloud/data/hub.log</string>
+  <key>StandardErrorPath</key><string>/opt/device-cloud/data/hub.log</string>
+</dict>
+</plist>

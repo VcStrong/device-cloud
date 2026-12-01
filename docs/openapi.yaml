@@ -1,0 +1,997 @@
+openapi: 3.0.3
+info:
+  title: 群测平台 device-cloud API
+  version: 0.1.0
+  description: |
+    手机群测平台 Hub 接口（本期 M0–M2）。
+    约定：所有 REST 返回 {code, message, data}，code=0 成功；HTTP 状态与错误类别对应。
+    错误码：40001 参数错误 / 40101 未登录或令牌失效 / 40301 无权限 / 40401 不存在 / 40901 设备已被占用 /
+    40902 设备不可用(离线/维护/待授权) / 40903 预约冲突 / 42201 文件不合法 / 42901 请求过于频繁 / 50001 内部错误 / 50201 设备执行失败。
+    分页：page(默认1) pageSize(默认20, 最大100)，返回 {items,total,page,pageSize}。时间 RFC3339 UTC。
+    WebSocket 端点（不在 paths 内）：
+      /ws/devices/{id}/video?token=&leaseId=  二进制 H.264 帧(首帧为 codec 元信息 JSON 文本消息) 或快照 JPEG；文本消息 {type:mode|rotation|offline}。(REQ-008)
+      /ws/devices/{id}/control?token=&leaseId=  文本 JSON：{seq,idem,type:touch|key|text|clipboard|rotate, ...}；服务端回 {ack:seq,ok,error}。无有效租约以 4403 关闭。(REQ-009)
+      /ws/devices/{id}/logcat?token=&level=&q=  文本行。(REQ-011)
+      /ws/events?token=  {type:device.status|alert|lease.*|reservation.*|run.progress, data}。(REQ-003/006/007/015)
+      /ws/group-sessions/{id}?token=  同步模式：客户端发 {seq,action}，服务端回 {seq,deviceId,status,message}。(REQ-013)
+      /ws/provider  Provider 注册/心跳/指令，Provider Token 鉴权（内部）。(REQ-019)
+servers:
+  - url: http://localhost:8080
+security:
+  - bearer: []
+tags:
+  - name: auth
+  - name: devices
+  - name: leases
+  - name: apks
+  - name: groupctl
+  - name: jobs
+  - name: reports
+  - name: system
+paths:
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: 登录（REQ-001）
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: {type: string}
+                password: {type: string}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          token: {type: string}
+                          expiresAt: {type: string, format: date-time}
+                          user: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Error'}
+  /api/v1/auth/me:
+    get:
+      tags: [auth]
+      summary: 当前用户（REQ-001）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/User'}
+        '401': {$ref: '#/components/responses/Error'}
+  /api/v1/users:
+    get:
+      tags: [auth]
+      summary: 用户列表（admin，REQ-001）
+      parameters: [{$ref: '#/components/parameters/Page'}, {$ref: '#/components/parameters/PageSize'}]
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+        '403': {$ref: '#/components/responses/Error'}
+    post:
+      tags: [auth]
+      summary: 新建用户（admin，REQ-001）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, role]
+              properties:
+                username: {type: string}
+                password: {type: string, minLength: 8}
+                role: {type: string, enum: [admin, member]}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+        '403': {$ref: '#/components/responses/Error'}
+  /api/v1/tokens:
+    get:
+      tags: [auth]
+      summary: API Token 列表（admin，REQ-001/REQ-016）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    post:
+      tags: [auth]
+      summary: 新建 API Token，明文只返回一次（admin，REQ-001）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: {type: string}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          id: {type: integer}
+                          name: {type: string}
+                          token: {type: string, description: 仅本次返回}
+  /api/v1/tokens/{id}:
+    delete:
+      tags: [auth]
+      summary: 删除 Token（admin，REQ-001）
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/devices:
+    get:
+      tags: [devices]
+      summary: 设备列表（REQ-004）
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {name: status, in: query, schema: {type: string, enum: [offline, unauthorized, idle, leased, running, maintenance, fault]}}
+        - {name: brand, in: query, schema: {type: string}}
+        - {name: androidVersion, in: query, schema: {type: string}}
+        - {name: groupId, in: query, schema: {type: integer}}
+        - {name: tag, in: query, schema: {type: string}}
+        - {name: q, in: query, description: 别名/型号/序列号, schema: {type: string}}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/PageMeta'
+                          - type: object
+                            properties:
+                              items: {type: array, items: {$ref: '#/components/schemas/Device'}}
+  /api/v1/devices/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      tags: [devices]
+      summary: 设备详情（REQ-002）
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/Device'}
+        '404': {$ref: '#/components/responses/Error'}
+    patch:
+      tags: [devices]
+      summary: 改别名/标签/分组/维护（维护仅 admin）（REQ-005）
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                alias: {type: string}
+                tags: {type: array, items: {type: string}}
+                groupIds: {type: array, items: {type: integer}}
+                maintenance: {type: boolean}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/devices/{id}/snapshot:
+    get:
+      tags: [devices]
+      summary: 缩略屏 JPEG，缓存 5s（REQ-004/REQ-008 快照模式）
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {name: w, in: query, description: 目标宽度, schema: {type: integer, default: 240}}
+      responses:
+        '200':
+          description: JPEG
+          content:
+            image/jpeg:
+              schema: {type: string, format: binary}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/v1/devices/{id}/screenshot:
+    post:
+      tags: [devices]
+      summary: 原分辨率截图并存证据（需租约，REQ-010）
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/LeaseHeader'}]
+      responses:
+        '200':
+          description: 返回证据
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/Artifact'}
+  /api/v1/devices/{id}/recordings:
+    post:
+      tags: [devices]
+      summary: 开始/停止录屏（需租约，最长 10 分钟，REQ-010）
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/LeaseHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: {type: string, enum: [start, stop]}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/devices/{id}/apps:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      tags: [devices]
+      summary: 已装应用（第三方）（REQ-011）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    post:
+      tags: [devices]
+      summary: 应用操作（需租约；uninstall/clear 写审计，REQ-011）
+      parameters: [{$ref: '#/components/parameters/LeaseHeader'}]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                action: {type: string, enum: [install, uninstall, clear, start, stop]}
+                package: {type: string}
+                apkId: {type: integer, description: install 时二选一}
+                file: {type: string, format: binary, description: install 时上传 APK，≤1GB}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+        '422': {$ref: '#/components/responses/Error'}
+        '502': {$ref: '#/components/responses/Error'}
+  /api/v1/devices/{id}/files:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      tags: [devices]
+      summary: 列目录或下载文件（/sdcard 下，REQ-011）
+      parameters:
+        - {name: path, in: query, required: true, schema: {type: string}}
+        - {name: download, in: query, schema: {type: boolean}}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    post:
+      tags: [devices]
+      summary: 上传文件（需租约，REQ-011）
+      parameters: [{$ref: '#/components/parameters/LeaseHeader'}]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                path: {type: string}
+                file: {type: string, format: binary}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/devices/{id}/shell:
+    post:
+      tags: [devices]
+      summary: 执行 Shell（admin + 租约，30s 超时，写审计，REQ-011）
+      parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/LeaseHeader'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cmd]
+              properties:
+                cmd: {type: string}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          exitCode: {type: integer}
+                          output: {type: string}
+        '403': {$ref: '#/components/responses/Error'}
+  /api/v1/devices/{id}/perf:
+    get:
+      tags: [devices]
+      summary: 性能采样（最近 N 分钟，REQ-011）
+      parameters:
+        - {$ref: '#/components/parameters/Id'}
+        - {name: minutes, in: query, schema: {type: integer, default: 10, maximum: 1440}}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/groups:
+    get:
+      tags: [devices]
+      summary: 分组列表（含设备数，REQ-005）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    post:
+      tags: [devices]
+      summary: 新建分组（REQ-005）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [name], properties: {name: {type: string}}}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/groups/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    put:
+      tags: [devices]
+      summary: 改名（REQ-005）
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object, properties: {name: {type: string}}}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    delete:
+      tags: [devices]
+      summary: 删除分组（不删设备，REQ-005）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/leases:
+    get:
+      tags: [leases]
+      summary: 租约列表（mine=true 只看自己，REQ-006）
+      parameters:
+        - {name: mine, in: query, schema: {type: boolean, default: true}}
+        - {name: deviceId, in: query, schema: {type: integer}}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    post:
+      tags: [leases]
+      summary: 申请租约（单台或多台，REQ-006）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceIds, purpose]
+              properties:
+                deviceIds: {type: array, items: {type: integer}, minItems: 1}
+                purpose: {type: string, enum: [manual, group, batch]}
+                ttlSeconds: {type: integer, default: 1800, maximum: 28800}
+                mode: {type: string, enum: [all, partial], default: all, description: all=全部成功才成功}
+      responses:
+        '200':
+          description: 每台结果
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          granted: {type: array, items: {$ref: '#/components/schemas/Lease'}}
+                          rejected:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                deviceId: {type: integer}
+                                code: {type: integer}
+                                message: {type: string}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/v1/leases/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post:
+      tags: [leases]
+      summary: 续期（REQ-006）
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object, properties: {ttlSeconds: {type: integer, default: 1800}}}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    delete:
+      tags: [leases]
+      summary: 释放；非本人仅 admin 可强制释放并写审计（REQ-006）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+        '403': {$ref: '#/components/responses/Error'}
+  /api/v1/reservations:
+    get:
+      tags: [leases]
+      summary: 预约列表（REQ-007）
+      parameters:
+        - {name: deviceId, in: query, schema: {type: integer}}
+        - {name: from, in: query, schema: {type: string, format: date-time}}
+        - {name: to, in: query, schema: {type: string, format: date-time}}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    post:
+      tags: [leases]
+      summary: 新建预约（15 分钟~8 小时，最多提前 7 天，REQ-007）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceId, startAt, endAt]
+              properties:
+                deviceId: {type: integer}
+                startAt: {type: string, format: date-time}
+                endAt: {type: string, format: date-time}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/v1/reservations/{id}:
+    delete:
+      tags: [leases]
+      summary: 取消预约（REQ-007）
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/apks:
+    get:
+      tags: [apks]
+      summary: APK 库（REQ-012）
+      parameters: [{$ref: '#/components/parameters/Page'}, {$ref: '#/components/parameters/PageSize'}, {name: package, in: query, schema: {type: string}}]
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    post:
+      tags: [apks]
+      summary: 上传 APK（sha256 去重，≤1GB，REQ-012）
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: {type: string, format: binary}
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/Apk'}
+        '422': {$ref: '#/components/responses/Error'}
+  /api/v1/apks/{id}:
+    delete:
+      tags: [apks]
+      summary: 删除 APK（被任务引用时 409，REQ-012）
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/batch/install:
+    post:
+      tags: [apks]
+      summary: 批量安装，自动租约、单台失败隔离（REQ-012）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceIds, apkId]
+              properties:
+                deviceIds: {type: array, items: {type: integer}}
+                apkId: {type: integer}
+                concurrency: {type: integer, default: 10, maximum: 30}
+                reinstall: {type: boolean, default: true}
+      responses:
+        '202':
+          description: 已受理
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: {type: object, properties: {batchId: {type: integer}}}
+  /api/v1/batch/{id}:
+    get:
+      tags: [apks]
+      summary: 批量操作进度（逐台，REQ-012）
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/group-sessions:
+    post:
+      tags: [groupctl]
+      summary: 建群控会话（申请所有设备租约，REQ-013）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceIds, masterDeviceId]
+              properties:
+                deviceIds: {type: array, items: {type: integer}}
+                masterDeviceId: {type: integer}
+                settings: {$ref: '#/components/schemas/GroupSettings'}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+        '409': {$ref: '#/components/responses/Error'}
+  /api/v1/group-sessions/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      tags: [groupctl]
+      summary: 会话详情与逐台逐步结果（REQ-013）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    delete:
+      tags: [groupctl]
+      summary: 结束会话并释放租约（REQ-013）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/group-sessions/{id}/execute:
+    post:
+      tags: [groupctl]
+      summary: 编排模式执行步骤（前端已二次确认；写审计，REQ-013/REQ-014）
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                templateId: {type: integer}
+                templateVersion: {type: integer}
+                steps: {type: array, items: {$ref: '#/components/schemas/Step'}}
+      responses:
+        '202': {$ref: '#/components/responses/Ok'}
+  /api/v1/templates:
+    get:
+      tags: [groupctl]
+      summary: 模板列表（REQ-014）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    post:
+      tags: [groupctl]
+      summary: 新建模板（REQ-014）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TemplateInput'}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/templates/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      tags: [groupctl]
+      summary: 模板详情（含版本列表，?version= 取某版，REQ-014）
+      parameters: [{name: version, in: query, schema: {type: integer}}]
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    put:
+      tags: [groupctl]
+      summary: 保存新版本；body 带 rollbackTo 时回滚到该版（REQ-014）
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/TemplateInput'
+                - type: object
+                  properties:
+                    rollbackTo: {type: integer}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    delete:
+      tags: [groupctl]
+      summary: 删除模板（REQ-014）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/jobs:
+    get:
+      tags: [jobs]
+      summary: 任务列表（REQ-015）
+      parameters: [{$ref: '#/components/parameters/Page'}, {$ref: '#/components/parameters/PageSize'}]
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    post:
+      tags: [jobs]
+      summary: 新建任务（admin，REQ-015）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/JobInput'}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+        '403': {$ref: '#/components/responses/Error'}
+  /api/v1/jobs/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      tags: [jobs]
+      summary: 任务详情（REQ-015）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    put:
+      tags: [jobs]
+      summary: 修改任务（admin，REQ-015）
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/JobInput'}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+    delete:
+      tags: [jobs]
+      summary: 删除任务（admin，REQ-015）
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/jobs/{id}/runs:
+    post:
+      tags: [jobs]
+      summary: 手动触发，可覆盖参数（REQ-015）
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                params: {type: object, additionalProperties: {type: string}}
+                apkId: {type: integer}
+      responses:
+        '202':
+          description: 已排队
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: {type: object, properties: {runId: {type: integer}}}
+  /api/v1/runs:
+    get:
+      tags: [reports]
+      summary: Run 列表（REQ-017）
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {name: jobId, in: query, schema: {type: integer}}
+        - {name: status, in: query, schema: {type: string, enum: [queued, running, passed, failed, canceled]}}
+        - {name: from, in: query, schema: {type: string, format: date-time}}
+        - {name: to, in: query, schema: {type: string, format: date-time}}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/runs/{id}:
+    get:
+      tags: [reports]
+      summary: Run 详情与报告：指标、矩阵、逐台结果、证据（REQ-015/REQ-017）
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: {$ref: '#/components/schemas/RunReport'}
+  /api/v1/runs/{id}/cancel:
+    post:
+      tags: [jobs]
+      summary: 取消 Run（10s 内停止并释放租约，REQ-015）
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+  /api/v1/artifacts/{id}:
+    get:
+      tags: [reports]
+      summary: 下载证据（过期返回 404 / 40401「证据已过期」，REQ-010/REQ-017）
+      parameters: [{$ref: '#/components/parameters/Id'}]
+      responses:
+        '200':
+          description: 文件
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '404': {$ref: '#/components/responses/Error'}
+  /api/v1/hooks/ci:
+    post:
+      tags: [jobs]
+      summary: CI 触发（API Token 鉴权，REQ-016）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jobKey]
+              properties:
+                jobKey: {type: string}
+                apkUrl: {type: string, format: uri}
+                apkId: {type: integer}
+                buildNo: {type: string}
+                params: {type: object, additionalProperties: {type: string}}
+                callbackUrl: {type: string, format: uri, description: 结束后 POST RunReport 摘要，失败重试 3 次}
+      responses:
+        '202':
+          description: 已排队
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Envelope'
+                  - type: object
+                    properties:
+                      data: {type: object, properties: {runId: {type: integer}, reportUrl: {type: string}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+  /api/v1/audit-logs:
+    get:
+      tags: [system]
+      summary: 审计查询；format=csv 导出（admin，REQ-018）
+      parameters:
+        - {$ref: '#/components/parameters/Page'}
+        - {$ref: '#/components/parameters/PageSize'}
+        - {name: actor, in: query, schema: {type: string}}
+        - {name: deviceId, in: query, schema: {type: integer}}
+        - {name: action, in: query, schema: {type: string}}
+        - {name: from, in: query, schema: {type: string, format: date-time}}
+        - {name: to, in: query, schema: {type: string, format: date-time}}
+        - {name: format, in: query, schema: {type: string, enum: [json, csv], default: json}}
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+        '403': {$ref: '#/components/responses/Error'}
+  /api/v1/health:
+    get:
+      tags: [system]
+      summary: 健康检查：adb / appium / provider（REQ-019）
+      security: []
+      responses:
+        '200': {$ref: '#/components/responses/Ok'}
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: JWT（登录）或 API Token（CI）
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: integer}}
+    Page: {name: page, in: query, schema: {type: integer, default: 1, minimum: 1}}
+    PageSize: {name: pageSize, in: query, schema: {type: integer, default: 20, maximum: 100}}
+    LeaseHeader: {name: X-Lease-Id, in: header, required: true, description: 当前持有的租约 ID，不匹配返回 409/40901, schema: {type: integer}}
+  responses:
+    Ok:
+      description: 成功
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Envelope'}
+    Error:
+      description: 失败（code 见 info 描述）
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Envelope'}
+  schemas:
+    Envelope:
+      type: object
+      required: [code, message]
+      properties:
+        code: {type: integer, example: 0}
+        message: {type: string, example: ok}
+        data: {nullable: true}
+    PageMeta:
+      type: object
+      properties:
+        total: {type: integer}
+        page: {type: integer}
+        pageSize: {type: integer}
+    User:
+      type: object
+      properties:
+        id: {type: integer}
+        username: {type: string}
+        role: {type: string, enum: [admin, member]}
+    Device:
+      type: object
+      properties:
+        id: {type: integer}
+        serial: {type: string}
+        providerId: {type: integer}
+        alias: {type: string}
+        brand: {type: string}
+        model: {type: string}
+        androidVersion: {type: string}
+        sdk: {type: integer}
+        abi: {type: string}
+        width: {type: integer}
+        height: {type: integer}
+        battery: {type: integer}
+        charging: {type: boolean}
+        network: {type: string}
+        status: {type: string, enum: [offline, unauthorized, idle, leased, running, maintenance, fault]}
+        tags: {type: array, items: {type: string}}
+        groupIds: {type: array, items: {type: integer}}
+        lease:
+          type: object
+          nullable: true
+          properties:
+            id: {type: integer}
+            holder: {type: string}
+            purpose: {type: string}
+            expiresAt: {type: string, format: date-time}
+        lastSeenAt: {type: string, format: date-time}
+    Lease:
+      type: object
+      properties:
+        id: {type: integer}
+        deviceId: {type: integer}
+        holder: {type: string}
+        purpose: {type: string, enum: [manual, group, batch, job]}
+        expiresAt: {type: string, format: date-time}
+    Apk:
+      type: object
+      properties:
+        id: {type: integer}
+        sha256: {type: string}
+        package: {type: string}
+        versionName: {type: string}
+        versionCode: {type: integer}
+        label: {type: string}
+        size: {type: integer}
+        createdAt: {type: string, format: date-time}
+    Artifact:
+      type: object
+      properties:
+        id: {type: integer}
+        kind: {type: string, enum: [screenshot, video, logcat, stdout, junit, perf]}
+        size: {type: integer}
+        url: {type: string}
+        expiresAt: {type: string, format: date-time}
+    GroupSettings:
+      type: object
+      properties:
+        concurrency: {type: integer, default: 10, maximum: 30}
+        normalize: {type: boolean, default: true}
+        failPolicy: {type: string, enum: [isolate, stopAll], default: isolate}
+        stepTimeoutSec: {type: integer, default: 10}
+    Step:
+      type: object
+      required: [type]
+      properties:
+        type: {type: string, enum: [tap, swipe, longPress, text, key, wait, screenshot, launchApp, install]}
+        x: {type: number, description: 归一化 0~1，4 位小数}
+        y: {type: number}
+        x2: {type: number}
+        y2: {type: number}
+        durationMs: {type: integer}
+        text: {type: string}
+        key: {type: string, enum: [back, home, recents, power, volumeUp, volumeDown]}
+        package: {type: string}
+        apkId: {type: integer}
+    TemplateInput:
+      type: object
+      required: [name, steps]
+      properties:
+        name: {type: string}
+        steps: {type: array, items: {$ref: '#/components/schemas/Step'}}
+        settings: {$ref: '#/components/schemas/GroupSettings'}
+    JobInput:
+      type: object
+      required: [key, name, command, match]
+      properties:
+        key: {type: string, description: CI 用的唯一键}
+        name: {type: string}
+        apkId: {type: integer}
+        command: {type: string, description: 在工作目录执行；env 注入 DC_APPIUM_URL DC_UDID DC_PARAMS DC_ARTIFACT_DIR}
+        workdir: {type: string}
+        repoUrl: {type: string}
+        branch: {type: string}
+        match:
+          type: object
+          properties:
+            deviceIds: {type: array, items: {type: integer}}
+            tags: {type: array, items: {type: string}}
+            brands: {type: array, items: {type: string}}
+            minSdk: {type: integer}
+            maxSdk: {type: integer}
+            count: {type: integer, description: 按条件匹配时取 N 台；不填则全部}
+        params: {type: object, additionalProperties: {type: string}}
+        priority: {type: integer, minimum: 1, maximum: 5, default: 3}
+        retries: {type: integer, minimum: 0, maximum: 3, default: 0}
+        timeoutSec: {type: integer, default: 1800}
+        cron: {type: string, description: 服务器时区 Asia/Shanghai}
+        callbackUrl: {type: string}
+    RunReport:
+      type: object
+      properties:
+        id: {type: integer}
+        jobId: {type: integer}
+        trigger: {type: string, enum: [manual, cron, ci]}
+        buildNo: {type: string}
+        status: {type: string, enum: [queued, running, passed, failed, canceled]}
+        startedAt: {type: string, format: date-time}
+        finishedAt: {type: string, format: date-time}
+        metrics:
+          type: object
+          properties:
+            passRate: {type: number}
+            failedCases: {type: integer}
+            deviceCount: {type: integer}
+            durationSec: {type: integer}
+        matrix:
+          type: object
+          properties:
+            models: {type: array, items: {type: string}}
+            osVersions: {type: array, items: {type: string}}
+            cells:
+              type: array
+              items:
+                type: object
+                properties:
+                  model: {type: string}
+                  osVersion: {type: string}
+                  status: {type: string, enum: [pass, fail, skip, blocked, none]}
+                  runItemIds: {type: array, items: {type: integer}}
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: integer}
+              deviceId: {type: integer}
+              deviceLabel: {type: string}
+              attempt: {type: integer}
+              status: {type: string, enum: [queued, running, pass, fail, skip, blocked, cancel]}
+              casesTotal: {type: integer}
+              casesFailed: {type: integer}
+              failedAt: {type: string, format: date-time}
+              message: {type: string}
+              artifacts: {type: array, items: {$ref: '#/components/schemas/Artifact'}}
