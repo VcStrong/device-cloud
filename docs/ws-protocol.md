@@ -56,3 +56,14 @@
 - `GET /artifacts/{id}?inline=1` 内联展示（图片预览）；默认 attachment。
 - `GET /leases`：默认只返回有效租约，`all=true` 带历史。
 - 批量申请租约 `mode=all` 失败时返回 409，`data` 里同样带 `{granted:[], rejected:[...]}`。
+
+## 第 1 轮审查后的行为补充
+
+- 所有 WS 建立后会定期复查：登录态（Token 被删 / JWT 过期 / 用户被删 → 4401，events / logcat 每 30 秒，视频 / 控制每 2 秒）；视频 / 控制还复查租约（失效 → 4403），控制通道每条指令执行前都校验租约。
+- 群控租约和单机一样默认 30 分钟：同步 WS 连着或编排执行中，服务端每 60 秒自动续期；页面关掉不续，到期释放，所有群控租约都没了会话自动结束。也可以用 `POST /leases/{id}` 续（会话详情 `devices[].leaseId`）。
+- 续期 / 新租约的到期时间不会越过别人下一个预约的开始时间（REQ-007）。
+- 预约生成的租约 15 分钟内没打开设备才自动取消，从租约生成时开始算。
+- `POST /hooks/ci` 只接受 API Token 或 admin 登录态；member 的 JWT 返回 403/40301。apkUrl / callbackUrl 有 SSRF 防护（见 deploy/config.example.yaml `outbound_allow_private`），下载失败原因只给分类（地址不允许访问 / 对方返回 HTTP xxx / 超时 / 无法连接）。
+- 同一任务只有 cron 触发的 Run 要等上一次跑完；手动 / CI 触发不互相阻塞。指定设备离线超过 60 秒、或排队超过 `run_queue_timeout`（默认 2 小时）的任务项标 blocked，Run 正常结束。
+- 录屏 stop 只返回本租约内的录屏，不会返回上一个占用人的。
+- 内置 Provider 用进程启动时随机生成的专用 token 连 `/ws/provider`；远程 Provider 用 provider_token，同名也不会被当成本机。
