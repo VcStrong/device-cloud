@@ -63,7 +63,17 @@
 - 群控租约和单机一样默认 30 分钟：同步 WS 连着或编排执行中，服务端每 60 秒自动续期；页面关掉不续，到期释放，所有群控租约都没了会话自动结束。也可以用 `POST /leases/{id}` 续（会话详情 `devices[].leaseId`）。
 - 续期 / 新租约的到期时间不会越过别人下一个预约的开始时间（REQ-007）。
 - 预约生成的租约 15 分钟内没打开设备才自动取消，从租约生成时开始算。
-- `POST /hooks/ci` 只接受 API Token 或 admin 登录态；member 的 JWT 返回 403/40301。apkUrl / callbackUrl 有 SSRF 防护（见 deploy/config.example.yaml `outbound_allow_private`），下载失败原因只给分类（地址不允许访问 / 对方返回 HTTP xxx / 超时 / 无法连接）。
+- `POST /hooks/ci` 只接受 API Token 或 admin 登录态；member 的 JWT 按「Token 不对」返回 401/40101（契约只有 401 / 404）。apkUrl / callbackUrl 有 SSRF 防护（见 deploy/config.example.yaml `outbound_allow_private`），下载失败原因只给分类（地址不允许访问 / 对方返回 HTTP xxx / 超时 / 无法连接）。
 - 同一任务只有 cron 触发的 Run 要等上一次跑完；手动 / CI 触发不互相阻塞。指定设备离线超过 60 秒、或排队超过 `run_queue_timeout`（默认 2 小时）的任务项标 blocked，Run 正常结束。
 - 录屏 stop 只返回本租约内的录屏，不会返回上一个占用人的。
 - 内置 Provider 用进程启动时随机生成的专用 token 连 `/ws/provider`；远程 Provider 用 provider_token，同名也不会被当成本机。
+
+## 第 2 轮审查后的行为补充
+
+- 群控同步 WS 每 30 秒复查登录态，失效以 4401 关闭（不再广播、不再续期）。
+- logcat WS 只有这台设备当前租约的持有人（或 admin 账号）能连，没有租约以 4403 关闭；租约释放后 2 秒内断开。
+- API Token 一律按 member 权限：能调 `/hooks/ci`、查设备 / Run、触发已有任务；不能管理用户 / Token、不能跑 Shell、不能建 / 改 / 删任务。
+- 群控里被踢出的设备：编排执行截完最后一张图后释放租约；同步模式踢出即释放；不再续期。
+- 续期只截「延长的部分」到别人下一个预约的开始时间，不会比原到期时间更早；原租约本来就越过预约的，按预约开始时「通知双方、到期后不再续期、转给预约人」处理。
+- cron：同一任务最多一个在跑 + 一个排队，再到点的那次合并跳过（审计 `job.cron_skip`）；排队中的 cron Run 排队超时从「轮到它可以调度」时开始算。
+- 带 apkUrl 的 Run 下载中途平台重启：重启后重新下载再执行。
