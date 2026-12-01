@@ -95,6 +95,19 @@ func (f *Fake) log(s string) {
 	f.mu.Unlock()
 }
 
+func (f *Fake) patFile() string {
+	return f.logFile() + ".pat"
+}
+
+// SetFailShell 命令包含 pat 时返回退出码 1（普通 shell 和常驻 shell 都生效）；空串取消。
+func (f *Fake) SetFailShell(pat string) {
+	p := f.patFile()
+	f.mu.Lock()
+	f.FailShell = pat
+	f.mu.Unlock()
+	_ = os.WriteFile(p, []byte(pat), 0o644)
+}
+
 func (f *Fake) logFile() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -298,12 +311,9 @@ func (f *Fake) Command(ctx context.Context, serial string, args ...string) *exec
 		return exec.CommandContext(ctx, "sh", "-c", `echo "12-01 10:00:00.000  100  100 I Demo: hello info"; echo "12-01 10:00:00.001  100  100 E Demo: boom error"; sleep 30`)
 	}
 	if len(args) == 1 && args[0] == "shell" {
-		// 常驻 shell：记录每条命令（Called 能查到），命中 FailShell 返回退出码 1
-		f.mu.Lock()
-		pat := f.FailShell
-		f.mu.Unlock()
-		c := exec.CommandContext(ctx, "sh", "-c", `while IFS= read -r l; do echo "$l" >> "$DC_LOG"; m="${l##*; echo }"; set -- $m; code=0; if [ -n "$FAILPAT" ]; then case "$l" in *"$FAILPAT"*) code=1;; esac; fi; echo "$1 $code"; done`)
-		c.Env = append(os.Environ(), "DC_LOG="+f.logFile(), "FAILPAT="+pat)
+		// 常驻 shell：记录每条命令（Called 能查到）；每条命令都读一次失败模式文件，SetFailShell 随时生效
+		c := exec.CommandContext(ctx, "sh", "-c", `while IFS= read -r l; do echo "$l" >> "$DC_LOG"; m="${l##*; echo }"; set -- $m; code=0; pat=$(cat "$DC_PAT" 2>/dev/null); if [ -n "$pat" ]; then case "$l" in *"$pat"*) code=1;; esac; fi; echo "$1 $code"; done`)
+		c.Env = append(os.Environ(), "DC_LOG="+f.logFile(), "DC_PAT="+f.patFile())
 		return c
 	}
 	return exec.CommandContext(ctx, "sh", "-c", "exit 0")

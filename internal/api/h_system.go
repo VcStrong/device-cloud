@@ -13,6 +13,7 @@ import (
 	"github.com/VcStrong/device-cloud/internal/auth"
 	"github.com/VcStrong/device-cloud/internal/devops"
 	"github.com/VcStrong/device-cloud/internal/errs"
+	"github.com/VcStrong/device-cloud/internal/lease"
 	"github.com/VcStrong/device-cloud/internal/stream"
 )
 
@@ -156,7 +157,8 @@ func (s *Server) wsLogcat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.CloseNow()
-	if _, err := s.wsAuth(r); err != nil {
+	p, err := s.wsAuth(r)
+	if err != nil {
 		wsCloseErr(c, err)
 		return
 	}
@@ -165,15 +167,49 @@ func (s *Server) wsLogcat(w http.ResponseWriter, r *http.Request) {
 		wsCloseErr(c, errs.BadRequest("设备 ID 不合法"))
 		return
 	}
+	// 只有这台设备当前租约的持有人（或 admin）能看日志（REQ-006）；租约没了就断开
+	if err := s.logcatAllowed(p, id); err != nil {
+		wsCloseErr(c, err)
+		return
+	}
 	lctx, lcancel := context.WithCancel(r.Context())
 	defer lcancel()
 	s.watchAuth(lctx, c, r)
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-lctx.Done():
+				return
+			case <-t.C:
+				if err := s.logcatAllowed(p, id); err != nil {
+					wsCloseErr(c, err)
+					return
+				}
+			}
+		}
+	}()
 	q := r.URL.Query()
 	if err := s.Ops.ServeLogcat(lctx, c, id, devops.LogFilter{Level: q.Get("level"), Q: q.Get("q")}); err != nil {
 		wsCloseErr(c, err)
 		return
 	}
 	_ = c.Close(websocket.StatusNormalClosure, "")
+}
+
+func (s *Server) logcatAllowed(p *auth.Principal, deviceID int64) error {
+	if _, err := s.Devices.Get(deviceID); err != nil {
+		return err
+	}
+	if p.IsAdmin() && p.Type == "user" {
+		return nil
+	}
+	l := s.Leases.ActiveFor(deviceID)
+	if l == nil || !lease.IsHolder(l, p) {
+		return errs.LeaseConflict("没有这台设备的租约，不能看日志")
+	}
+	return nil
 }
 
 // wsEvents 全局事件（REQ-003/006/007/015）：{type, data, at}。
@@ -232,5 +268,5 @@ func (s *Server) wsGroup(w http.ResponseWriter, r *http.Request) {
 	if err == nil && perr != nil {
 		err = errs.BadRequest("会话 ID 不合法")
 	}
-	s.Group.ServeSync(w, r, p, id, clientIP(r, s.trusted), err)
+	s.Group.ServeSync(w, r, p, id, clientIP(r, s.trusted), s.recheck(r), err)
 }

@@ -277,7 +277,10 @@ func (s *Service) authToken(t string) (*Principal, error) {
 	if err != nil {
 		return nil, errs.Unauthorized("API Token 无效")
 	}
-	role := u.Role
+	// API Token 给 CI 用：不管创建者是谁，一律按 member 权限（不能管用户 / Token、不能跑 Shell、不能建任务），
+	// 能调 /hooks/ci、查 Run、触发已有任务（REQ-001/016，契约没有 scope 字段，这里取最小权限）
+	_ = u
+	role := RoleMember
 	_, _ = s.db.Exec(`UPDATE api_tokens SET last_used_at=? WHERE id=?`, store.T(s.now()), id)
 	return &Principal{Type: "token", ID: uid, TokenID: id, Name: name, Role: role}, nil
 }

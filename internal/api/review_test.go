@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/VcStrong/device-cloud/internal/adb/adbtest"
 	"github.com/VcStrong/device-cloud/internal/errs"
+	"github.com/VcStrong/device-cloud/internal/groupctl"
 	"github.com/VcStrong/device-cloud/internal/netguard"
 	"github.com/VcStrong/device-cloud/internal/stream"
 )
@@ -90,8 +92,27 @@ func TestReviewLeaseAndGroup(t *testing.T) {
 		r := e.do("POST", fmt.Sprintf("/api/v1/leases/%d", lid), e.admin, map[string]any{"ttlSeconds": 28800})
 		e.ok(r)
 		exp, _ := time.Parse(time.RFC3339, r.m()["expiresAt"].(string))
-		if exp.After(start.Add(time.Second)) {
+		orig, _ := e.srv.Leases.Get(lid)
+		_ = orig
+		// 原租约 30 分钟已经越过预约开始（20 分钟后）：续期不再延长，也不比原到期更早
+		if exp.After(time.Now().Add(31 * time.Minute)) {
 			t.Fatalf("续期到 %v，越过了预约开始 %v", exp, start)
+		}
+		if exp.Before(time.Now().Add(29 * time.Minute)) {
+			t.Fatalf("续期不应把原到期时间截短：%v", exp)
+		}
+		// 再新建一个短租约（5 分钟）后续期 8 小时：只能续到预约开始
+		e.ok(e.do("DELETE", fmt.Sprintf("/api/v1/leases/%d", lid), e.admin, nil))
+		r = e.do("POST", "/api/v1/leases", e.admin, map[string]any{"deviceIds": []int64{d1}, "purpose": "manual", "ttlSeconds": 300})
+		e.ok(r)
+		var g struct{ Granted []struct{ ID int64 } }
+		r.into(t, &g)
+		lid = g.Granted[0].ID
+		r = e.do("POST", fmt.Sprintf("/api/v1/leases/%d", lid), e.admin, map[string]any{"ttlSeconds": 28800})
+		e.ok(r)
+		exp, _ = time.Parse(time.RFC3339, r.m()["expiresAt"].(string))
+		if exp.After(start.Add(time.Second)) || exp.Before(start.Add(-time.Second)) {
+			t.Fatalf("续期应截到预约开始 %v，got %v", start, exp)
 		}
 		e.ok(e.do("DELETE", fmt.Sprintf("/api/v1/leases/%d", lid), e.admin, nil))
 	})
@@ -129,10 +150,10 @@ func TestReviewLeaseAndGroup(t *testing.T) {
 			t.Fatal("同步动作应写审计")
 		}
 		// S2 的步骤失败被踢出，最后截图仍要有
-		e.fake.FailShell = "input keyevent 26"
+		e.fake.SetFailShell("input keyevent 26")
 		e.ok(e.do("POST", fmt.Sprintf("/api/v1/group-sessions/%d/execute", sid), e.member, map[string]any{"steps": []map[string]any{{"type": "key", "key": "power"}}}))
 		e.srv.Group.Wait()
-		e.fake.FailShell = ""
+		e.fake.SetFailShell("")
 		r = e.do("GET", fmt.Sprintf("/api/v1/group-sessions/%d", sid), e.member, nil)
 		var v struct {
 			Executions []struct {
@@ -146,6 +167,8 @@ func TestReviewLeaseAndGroup(t *testing.T) {
 		if len(v.Executions[0].FinalScreenshots) != 2 {
 			t.Fatal("失败 / 被踢出的设备也要有最后截图", string(r.Data))
 		}
+		// 被踢出的那台截完图释放租约，别人可以用
+		e.waitFor("被踢出的设备释放", func() bool { return e.getDev(d1).Status == "idle" || e.getDev(d2).Status == "idle" })
 		tr := e.do("POST", "/api/v1/templates", e.member, map[string]any{"name": "del", "steps": []map[string]any{{"type": "wait", "durationMs": 1}}})
 		tid := tr.m()["id"]
 		e.ok(e.do("DELETE", fmt.Sprintf("/api/v1/templates/%v", tid), e.member, nil))
@@ -240,8 +263,11 @@ func TestReviewScheduler(t *testing.T) {
 	})
 	t.Run("REQ-015 cron 到点触发；上一次没跑完这次排队不并发", func(t *testing.T) {
 		id := e.createJob(map[string]any{"key": "cron", "name": "cron", "command": "sleep 2", "cron": "0 3 * * *", "match": map[string]any{"count": 1}})
-		if !e.srv.Scheduler.RunCronNow(id) || !e.srv.Scheduler.RunCronNow(id) {
+		if !e.srv.Scheduler.RunCronNow(id) || !e.srv.Scheduler.RunCronNow(id) || !e.srv.Scheduler.RunCronNow(id) {
 			t.Fatal("cron 没注册")
+		}
+		if !e.auditHas("job.cron_skip", fmt.Sprintf("jobId=%d", id)) {
+			t.Fatal("第 3 次应合并跳过（最多一个在跑 + 一个排队）")
 		}
 		r := e.do("GET", fmt.Sprintf("/api/v1/runs?jobId=%d", id), e.member, nil)
 		var p struct {
@@ -294,7 +320,7 @@ func TestReviewScheduler(t *testing.T) {
 func TestReviewCI(t *testing.T) {
 	e := newEnv(t)
 	e.createJob(map[string]any{"key": "ci", "name": "ci", "command": "true", "match": map[string]any{"count": 1}})
-	e.fail(e.do("POST", "/api/v1/hooks/ci", e.member, map[string]any{"jobKey": "ci"}), 403, errs.CodeForbidden)
+	e.fail(e.do("POST", "/api/v1/hooks/ci", e.member, map[string]any{"jobKey": "ci"}), 401, errs.CodeUnauthorized)
 	tok := e.do("POST", "/api/v1/tokens", e.admin, map[string]any{"name": "ci"}).m()["token"].(string)
 
 	t.Run("callback 一直失败：共 4 次（1 + 重试 3 次），指数退避", func(t *testing.T) {
@@ -336,4 +362,89 @@ func TestReviewCI(t *testing.T) {
 		}
 	})
 	_ = os.Getenv
+}
+
+func TestReviewRound2(t *testing.T) {
+	e := newEnv(t)
+	d1, d2 := e.deviceID("S1"), e.deviceID("S2")
+
+	t.Run("REQ-001 群控同步 WS：用户被删后断开（4401）", func(t *testing.T) {
+		old := groupctlRecheck(100 * time.Millisecond)
+		defer groupctlRecheck(old)
+		u := e.loginNew("gsync")
+		r := e.do("POST", "/api/v1/group-sessions", u, map[string]any{"deviceIds": []int64{d2}, "masterDeviceId": d1})
+		e.ok(r)
+		c, err := e.ws(fmt.Sprintf("/ws/group-sessions/%v?token=%s", r.m()["id"], u))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = e.srv.DB.Exec(`DELETE FROM users WHERE username='gsync'`)
+		if code := readClose(c); code != 4401 {
+			t.Fatal(code)
+		}
+		e.srv.recoverAfterRestart() // 收掉这个会话的租约
+	})
+	t.Run("REQ-006 logcat：没有租约 4403，有租约才能看", func(t *testing.T) {
+		c, _ := e.ws(fmt.Sprintf("/ws/devices/%d/logcat?token=%s", d1, e.member))
+		if code := readClose(c); code != stream.CloseNoLease {
+			t.Fatal(code)
+		}
+		lid := e.lease(e.member, d1)
+		c, err := e.ws(fmt.Sprintf("/ws/devices/%d/logcat?token=%s", d1, e.member))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, _, err := c.Read(ctx); err != nil {
+			t.Fatal("有租约应能收到日志", err)
+		}
+		e.ok(e.do("DELETE", fmt.Sprintf("/api/v1/leases/%d", lid), e.member, nil))
+		if code := readClose(c); code != stream.CloseNoLease {
+			t.Fatal("租约释放后应断开", code)
+		}
+	})
+	t.Run("REQ-001 API Token 只有 member 权限（不能管用户 / Token、不能跑 Shell）", func(t *testing.T) {
+		tok := e.do("POST", "/api/v1/tokens", e.admin, map[string]any{"name": "ci"}).m()["token"].(string)
+		e.fail(e.do("GET", "/api/v1/users", tok, nil), 403, errs.CodeForbidden)
+		e.fail(e.do("POST", "/api/v1/tokens", tok, map[string]any{"name": "x"}), 403, errs.CodeForbidden)
+		e.fail(e.do("POST", fmt.Sprintf("/api/v1/devices/%d/shell", d1), tok, map[string]any{"cmd": "id"}), 403, errs.CodeForbidden)
+		e.ok(e.do("GET", "/api/v1/runs", tok, nil))
+	})
+	t.Run("REQ-012 按 sha256 复用会刷新新旧，不会被当成最旧删掉", func(t *testing.T) {
+		first := e.uploadApk(e.member, "com.keep.me", "keep")
+		for i := 0; i < 49; i++ {
+			e.uploadApk(e.member, "com.fill.app", fmt.Sprint(i))
+		}
+		again := e.uploadApk(e.member, "com.keep.me", "keep")
+		if again["reused"] != true {
+			t.Fatal("应复用")
+		}
+		e.uploadApk(e.member, "com.fill.app", "one-more")
+		var n int
+		_ = e.srv.DB.QueryRow(`SELECT COUNT(*) FROM apks WHERE id=?`, first["id"]).Scan(&n)
+		if n != 1 {
+			t.Fatal("刚复用的 APK 不应被清理")
+		}
+	})
+	t.Run("REQ-016 下载 APK 中途重启：重启后重新下载并执行", func(t *testing.T) {
+		apkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(apktestBuild("com.restart.app")) }))
+		defer apkSrv.Close()
+		id := e.createJob(map[string]any{"key": "rs", "name": "rs", "command": "true", "match": map[string]any{"count": 1}})
+		now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+		res, err := e.srv.DB.Exec(`INSERT INTO runs(job_id,job_name,trigger,apk_url,status,message,queued_at) VALUES(?,?,?,?,?,?,?)`, id, "rs", "ci", apkSrv.URL+"/a.apk", "queued", "正在下载 APK", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rid, _ := res.LastInsertId()
+		_, _ = e.srv.DB.Exec(`INSERT INTO run_items(run_id,slot,pinned_device_id,attempt,status,queued_at) VALUES(?,0,0,1,'queued',?)`, rid, now)
+		e.srv.Scheduler.RecoverForTest()
+		e.waitRun(rid, "passed")
+	})
+}
+
+func groupctlRecheck(d time.Duration) time.Duration {
+	old := groupctl.RecheckInterval
+	groupctl.RecheckInterval = d
+	return old
 }

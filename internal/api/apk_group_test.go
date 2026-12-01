@@ -164,8 +164,8 @@ func TestGroupControl(t *testing.T) {
 		}
 	})
 	t.Run("编排执行：逐台逐步结果 + 最后截图；失败隔离", func(t *testing.T) {
-		e.fake.FailShell = "input keyevent 187"
-		defer func() { e.fake.FailShell = "" }()
+		e.fake.SetFailShell("input keyevent 187")
+		defer func() { e.fake.SetFailShell("") }()
 		steps := []map[string]any{
 			{"type": "tap", "x": 0.123456, "y": 0.5},
 			{"type": "key", "key": "home"},
@@ -209,7 +209,7 @@ func TestGroupControl(t *testing.T) {
 			t.Fatal("群控执行应写审计")
 		}
 		// 让 S2 的某一步失败：隔离继续，S1 继续
-		e.fake.FailShell = "input keyevent 187"
+		e.fake.SetFailShell("input keyevent 187")
 		_ = e.do("POST", "/api/v1/users", e.admin, nil)
 		r = e.do("POST", fmt.Sprintf("/api/v1/group-sessions/%d/execute", sid), e.member, map[string]any{"steps": []map[string]any{{"type": "key", "key": "recents"}, {"type": "key", "key": "back"}}})
 		e.ok(r)

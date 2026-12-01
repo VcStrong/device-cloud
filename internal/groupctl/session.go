@@ -67,13 +67,14 @@ func New(db *store.DB, dev *device.Service, leases *lease.Service, arts *report.
 }
 
 type devInfo struct {
-	id      int64
-	label   string
-	model   string
-	w, h    int
-	at      time.Time
-	shell   *adb.ShellSession
-	leaseID int64
+	id       int64
+	label    string
+	model    string
+	w, h     int
+	at       time.Time
+	shell    *adb.ShellSession
+	leaseID  int64
+	released bool
 }
 
 type gsession struct {
@@ -292,6 +293,22 @@ func (gs *gsession) end() {
 	s.bus.Publish("group.ended", map[string]any{"sessionId": gs.id})
 }
 
+// releaseKicked 被踢出的设备截完最后一张图后释放群控租约，别人可以用（REQ-013）。
+func (gs *gsession) releaseKicked() {
+	gs.mu.Lock()
+	var ids []int64
+	for did := range gs.kicked {
+		if d := gs.devs[did]; d != nil && !d.released {
+			d.released = true
+			ids = append(ids, d.leaseID)
+		}
+	}
+	gs.mu.Unlock()
+	for _, l := range ids {
+		gs.s.leases.ReleaseSystem(l, lease.ReasonDone)
+	}
+}
+
 func (gs *gsession) kick(deviceID int64, reason string) {
 	gs.mu.Lock()
 	if _, ok := gs.kicked[deviceID]; ok || gs.devs[deviceID] == nil {
@@ -337,7 +354,7 @@ func (gs *gsession) keepAlive() {
 }
 
 func (gs *gsession) renewAll() {
-	for _, d := range gs.participants() {
+	for _, d := range gs.activeDevices(true) {
 		_, _ = gs.s.leases.Renew(gs.by, d.leaseID, 0)
 	}
 }
@@ -580,6 +597,7 @@ func (gs *gsession) runExecution(ctx context.Context, execID int64, steps []Step
 			r.Artifact = a
 			s.saveResult(gs.id, r)
 		}
+		gs.releaseKicked()
 		_, _ = s.db.Exec(`UPDATE group_executions SET status=?, finished_at=? WHERE id=?`, status, store.Now(), execID)
 		gs.mu.Lock()
 		gs.running = false
@@ -813,7 +831,10 @@ func isASCII(s string) bool {
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // ServeSync 同步模式 WS（REQ-013）：客户端发 {seq, action:Step}；服务端逐台回 {seq,deviceId,status,message}，最后回 {seq,done:true}。
-func (s *Service) ServeSync(w http.ResponseWriter, r *http.Request, p *auth.Principal, id int64, ip string, authErr error) {
+// RecheckInterval 同步 WS 复查登录态的间隔。
+var RecheckInterval = 30 * time.Second
+
+func (s *Service) ServeSync(w http.ResponseWriter, r *http.Request, p *auth.Principal, id int64, ip string, recheck func() error, authErr error) {
 	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
@@ -846,6 +867,24 @@ func (s *Service) ServeSync(w http.ResponseWriter, r *http.Request, p *auth.Prin
 		wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		_ = c.Write(wctx, websocket.MessageText, b)
+	}
+	// 定期复查登录态：Token 被删 / JWT 过期 / 用户被删就断开（不再广播、不再续期）（REQ-001）
+	if recheck != nil {
+		go func() {
+			t := time.NewTicker(RecheckInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if err := recheck(); err != nil {
+						_ = c.Close(4401, errs.As(err).Msg)
+						return
+					}
+				}
+			}
+		}()
 	}
 	// 会话结束时关闭
 	go func() {
@@ -897,6 +936,9 @@ func (s *Service) ServeSync(w http.ResponseWriter, r *http.Request, p *auth.Prin
 			if r.Status != "ok" && gs.settings.FailPolicy == "isolate" {
 				gs.kick(r.DeviceID, r.Message)
 			}
+		}
+		if gs.settings.FailPolicy == "isolate" {
+			gs.releaseKicked() // 同步模式没有最后截图，踢出就释放
 		}
 		send(map[string]any{"seq": msg.Seq, "done": true, "elapsedMs": time.Since(start).Milliseconds(), "devices": len(results)})
 		slog.Debug("group sync", "session", id, "step", describe(msg.Action), "ms", time.Since(start).Milliseconds())

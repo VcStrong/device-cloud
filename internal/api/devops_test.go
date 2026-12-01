@@ -236,6 +236,7 @@ func TestWebSockets(t *testing.T) {
 		}
 	})
 	t.Run("logcat：按级别过滤", func(t *testing.T) {
+		e.lease(e.member, d1)
 		c, err := e.ws(fmt.Sprintf("/ws/devices/%d/logcat?token=%s&level=E", d1, e.member))
 		if err != nil {
 			t.Fatal(err)
