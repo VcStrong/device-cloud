@@ -37,6 +37,8 @@ type Fake struct {
 	FailInstall string
 	// FailShell 命令包含这个子串时返回退出码 1
 	FailShell string
+	// FailPairPattern 配对地址/配对码包含这个子串时配对失败
+	FailPairPattern string
 	Files     map[string][]byte
 	shellLog  string
 	brk       chan struct{}
@@ -301,8 +303,32 @@ func (f *Fake) Forward(ctx context.Context, serial, local, remote string) error 
 	return errors.New("fake: forward unsupported")
 }
 func (f *Fake) ForwardRemove(ctx context.Context, serial, local string) error { return nil }
-func (f *Fake) Connect(ctx context.Context, addr string) error                { return nil }
-func (f *Fake) Reconnect(ctx context.Context, serial string) error            { return nil }
+func (f *Fake) Connect(ctx context.Context, addr string) error {
+	f.log("connect " + addr)
+	return nil
+}
+func (f *Fake) Reconnect(ctx context.Context, serial string) error { return nil }
+
+// Pair 记录配对调用；测试里用 FailPairPattern 模拟配对失败。
+func (f *Fake) Pair(ctx context.Context, addr, code string) error {
+	f.log("pair " + addr + " " + code)
+	if f.FailPairPattern != "" && strings.Contains(addr+code, f.FailPairPattern) {
+		return errors.New("pair failed: invalid code")
+	}
+	return nil
+}
+
+// Tcpip 记录调用并返回确定性的测试地址（identity 作为 IP 末段，便于断言）。
+func (f *Fake) Tcpip(ctx context.Context, serial string, port int) (string, error) {
+	f.log("tcpip " + serial + " " + fmt.Sprint(port))
+	if _, err := f.dev(serial); err != nil {
+		return "", err
+	}
+	if port <= 0 {
+		port = 5555
+	}
+	return "192.168.1.50:" + fmt.Sprint(port), nil
+}
 
 // Command logcat 输出几行；shell 是一个回显 marker 的假 shell。
 func (f *Fake) Command(ctx context.Context, serial string, args ...string) *exec.Cmd {

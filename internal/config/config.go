@@ -2,6 +2,7 @@
 package config
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -62,6 +63,10 @@ type Config struct {
 	KBMCPToken   string `yaml:"kb_mcp_token"`    // 环境变量 DC_KB_MCP_TOKEN，机密不落库
 	ZentaoURL    string `yaml:"zentao_url"`      // 禅道地址（报告回写）
 	JenkinsURL   string `yaml:"jenkins_url"`     // Jenkins 地址
+
+	// 无线连接 / 扫码注册（REQ-028）
+	WirelessReconnect Dur    `yaml:"wireless_reconnect"`  // 记忆设备掉线自动重连间隔（默认 30s）
+	WirelessAgentURL  string `yaml:"wireless_agent_url"`  // 手机端控制程序安装包地址；空 = 未配置，报名页只显示说明
 }
 
 // Dur 支持 "30m" 这类写法。
@@ -102,6 +107,7 @@ func Default() *Config {
 
 		OutboundAllowPrivate: true,
 		RunQueueTimeout:      Dur{2 * time.Hour},
+		WirelessReconnect:    Dur{30 * time.Second},
 	}
 }
 
@@ -140,6 +146,12 @@ func Load(path string) (*Config, error) {
 	env("DC_KB_MCP_TOKEN", &c.KBMCPToken)
 	env("DC_ZENTAO_URL", &c.ZentaoURL)
 	env("DC_JENKINS_URL", &c.JenkinsURL)
+	env("DC_WIRELESS_AGENT_URL", &c.WirelessAgentURL)
+	if v := os.Getenv("DC_WIRELESS_RECONNECT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.WirelessReconnect = Dur{d}
+		}
+	}
 	if v := os.Getenv("DC_TRUSTED_PROXIES"); v != "" {
 		c.TrustedProxies = strings.Split(v, ",")
 	}
@@ -163,6 +175,40 @@ func Load(path string) (*Config, error) {
 
 func (c *Config) Path(parts ...string) string {
 	return filepath.Join(append([]string{c.DataDir}, parts...)...)
+}
+
+// PublicBaseURL 对外可访问地址：未配置 public_url 时按「本机第一个内网 IPv4 + 监听端口」推导，
+// 让扫码的手机能直接访问平台（REQ-028）。
+func (c *Config) PublicBaseURL() string {
+	if strings.TrimSpace(c.PublicURL) != "" {
+		return strings.TrimRight(c.PublicURL, "/")
+	}
+	_, port, err := net.SplitHostPort(c.Listen)
+	if err != nil || port == "" {
+		_, port, _ = net.SplitHostPort(Default().Listen)
+	}
+	if port == "" {
+		port = "22555"
+	}
+	ifaces, _ := net.Interfaces()
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, _ := iface.Addrs()
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := ipnet.IP.To4()
+			if ip == nil || ip.IsLoopback() {
+				continue
+			}
+			return "http://" + net.JoinHostPort(ip.String(), port)
+		}
+	}
+	return "http://127.0.0.1:" + port
 }
 
 // Location 服务器时区（cron 用），默认 Asia/Shanghai。

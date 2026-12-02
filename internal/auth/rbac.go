@@ -54,6 +54,7 @@ const (
 	PermMCP          = "mcp.call"       // MCP 接口
 	PermWriteback    = "writeback"      // 报告回写配置
 	PermAISteps      = "ai.steps"       // AI 生成测试步骤
+	PermWireless     = "wireless.manage" // 无线配对 / 扫码注册 / 记忆设备管理
 )
 
 var rolePerms = map[string]map[string]bool{
@@ -65,7 +66,7 @@ var rolePerms = map[string]map[string]bool{
 	RoleDeviceAdmin: {
 		PermDeviceWrite: true, PermShell: true, PermLease: true, PermGroupCtl: true,
 		PermAPK: true, PermJobTrigger: true, PermReport: true, PermLinkHealth: true,
-		PermProviderNode: true,
+		PermProviderNode: true, PermWireless: true,
 	},
 	RoleTester: {
 		PermLease: true, PermGroupCtl: true, PermJobTrigger: true, PermReport: true,
@@ -79,7 +80,7 @@ func allPerms() map[string]bool {
 		PermUserManage: true, PermTokenManage: true, PermAuditRead: true, PermDeviceWrite: true,
 		PermShell: true, PermJobWrite: true, PermJobTrigger: true, PermLease: true,
 		PermGroupCtl: true, PermAPK: true, PermReport: true, PermLinkHealth: true,
-		PermProviderNode: true, PermKBAdmin: true, PermMCP: true, PermWriteback: true, PermAISteps: true,
+		PermProviderNode: true, PermKBAdmin: true, PermMCP: true, PermWriteback: true, PermAISteps: true, PermWireless: true,
 	}
 }
 

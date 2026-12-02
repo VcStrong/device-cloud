@@ -371,6 +371,12 @@ func (r *remoteClient) Connect(ctx context.Context, addr string) error          
 func (r *remoteClient) Reconnect(ctx context.Context, serial string) error {
 	return errRemoteUnsupported
 }
+func (r *remoteClient) Pair(ctx context.Context, addr, code string) error {
+	return errRemoteUnsupported
+}
+func (r *remoteClient) Tcpip(ctx context.Context, serial string, port int) (string, error) {
+	return "", errRemoteUnsupported
+}
 func (r *remoteClient) Command(ctx context.Context, serial string, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, "sh", "-c", "echo '远程 Provider 暂不支持该操作' >&2; exit 1")
 }

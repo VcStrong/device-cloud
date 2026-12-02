@@ -25,6 +25,7 @@ import (
 	"github.com/VcStrong/device-cloud/internal/lease"
 	"github.com/VcStrong/device-cloud/internal/kb"
 	"github.com/VcStrong/device-cloud/internal/writeback"
+	"github.com/VcStrong/device-cloud/internal/wireless"
 	"github.com/VcStrong/device-cloud/internal/netguard"
 	"github.com/VcStrong/device-cloud/internal/provider"
 	"github.com/VcStrong/device-cloud/internal/report"
@@ -54,6 +55,7 @@ type Server struct {
 	ADB       adb.Client
 	KB        *kb.Service       // M4 KB 适配层
 	Writeback *writeback.Service // M4 报告回写
+	Wireless  *wireless.Service  // 无线连接 / 扫码注册（REQ-028）
 
 	mux     *http.ServeMux
 	trusted []*net.IPNet
@@ -94,6 +96,7 @@ func New(cfg *config.Config, db *store.DB, adbc adb.Client) (*Server, error) {
 	})
 	s.KB = kb.New(db, cfg.KBMCPURL, cfg.KBMCPToken)
 	s.Writeback = writeback.New(db, cfg.OutboundAllowPrivate, cfg.ZentaoURL, cfg.JenkinsURL)
+	s.Wireless = wireless.New(db, adbc, s.Bus, cfg.PublicBaseURL(), cfg.WirelessAgentURL)
 	if err := s.Auth.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword); err != nil {
 		return nil, fmt.Errorf("初始化管理员失败：%w", err)
 	}
@@ -107,6 +110,7 @@ func (s *Server) Start(ctx context.Context) {
 	go s.Leases.Run(ctx)
 	go s.Scheduler.Run(ctx)
 	go s.Ops.RunPerf(ctx)
+	go s.Wireless.ReconnectLoop(ctx, s.Cfg.WirelessReconnect.Duration)
 	go func() {
 		t := time.NewTicker(time.Hour)
 		defer t.Stop()
@@ -380,6 +384,18 @@ func (s *Server) routes() {
 	s.handle("GET /api/v1/writeback/targets", user, s.writebackTargets)
 	s.handle("POST /api/v1/runs/{id}/writeback", opts{perm: "writeback", audit: "writeback.send"}, s.writebackSend)
 	s.handle("GET /api/v1/runs/{id}/writeback", user, s.writebackLogs)
+	// 无线连接 / 扫码注册（REQ-028）
+	s.handle("GET /api/v1/wireless/tokens", opts{perm: auth.PermWireless}, s.wirelessListTokens)
+	s.handle("POST /api/v1/wireless/tokens", opts{perm: auth.PermWireless, audit: "wireless.token.create"}, s.wirelessCreateToken)
+	s.handle("DELETE /api/v1/wireless/tokens/{id}", opts{perm: auth.PermWireless, audit: "wireless.token.revoke"}, s.wirelessRevokeToken)
+	s.handle("POST /api/v1/wireless/pair", opts{perm: auth.PermWireless, audit: "wireless.pair"}, s.wirelessPair)
+	s.handle("POST /api/v1/wireless/tcpip", opts{perm: auth.PermWireless, audit: "wireless.tcpip"}, s.wirelessTcpip)
+	s.handle("GET /api/v1/wireless/devices", opts{perm: auth.PermWireless}, s.wirelessDevices)
+	s.handle("POST /api/v1/wireless/devices/{id}/offline", opts{perm: auth.PermWireless, audit: "wireless.offline"}, s.wirelessOffline)
+	s.handle("DELETE /api/v1/wireless/devices/{id}", opts{perm: auth.PermWireless, audit: "wireless.forget"}, s.wirelessForget)
+	s.handle("GET /api/v1/wireless/discover", opts{perm: auth.PermWireless}, s.wirelessDiscover)
+	s.handle("POST /api/v1/wireless/register", opts{public: true, audit: "wireless.register"}, s.wirelessRegister)
+	s.handle("GET /e/{token}", pub, s.wirelessEnrollPage)
 
 	// WebSocket
 	s.mux.HandleFunc("GET /ws/devices/{id}/video", s.wsVideo)

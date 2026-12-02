@@ -1,0 +1,472 @@
+// Package wireless 无线连接与扫码注册（REQ-028）：一次性配对令牌、控制程序上报注册、
+// 记住 ip:port 掉线自动重连、令牌吊销 / 设备下线删除。仅 Android + 同一内网（iOS / relay 按 Q006 延后）。
+package wireless
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/VcStrong/device-cloud/internal/adb"
+	"github.com/VcStrong/device-cloud/internal/errs"
+	"github.com/VcStrong/device-cloud/internal/events"
+	"github.com/VcStrong/device-cloud/internal/store"
+)
+
+// 令牌状态。
+const (
+	TokenPending = "pending"
+	TokenUsed    = "used"
+	TokenRevoked = "revoked"
+)
+
+// 记忆设备状态。
+const (
+	DevRegistered = "registered"
+	DevOnline     = "online"
+	DevOffline    = "offline"
+)
+
+const TokenPrefix = "DCW-"
+
+// Token 一次性配对令牌（回复给前端；明文只返回一次）。
+type Token struct {
+	ID          int64     `json:"id"`
+	Workspace   string    `json:"workspace"`
+	ProviderID  int64     `json:"providerId"`
+	Status      string    `json:"status"`
+	CreatedBy   string    `json:"createdBy"`
+	CreatedAt   time.Time `json:"createdAt"`
+	ExpiresAt   time.Time `json:"expiresAt"`
+	UsedAt      *time.Time `json:"usedAt,omitempty"`
+}
+
+// RegisterInput 手机端控制程序上报注册。
+type RegisterInput struct {
+	Token          string `json:"token"`
+	Serial         string `json:"serial"` // ro.serialno，跨 transport 不变
+	Model          string `json:"model"`
+	Brand          string `json:"brand"`
+	AndroidVersion string `json:"androidVersion"`
+	IP             string `json:"ip"`
+	Port           int    `json:"port"`
+	Addr           string `json:"addr"`      // 可选 ip:port，优先于 ip+port
+	Workspace      string `json:"workspace"` // 可选，覆盖令牌里的工作空间
+}
+
+// Remembered 平台记忆的无线设备。
+type Remembered struct {
+	ID             int64      `json:"id"`
+	Addr           string     `json:"addr"`
+	Identity       string     `json:"serial"`
+	Brand          string     `json:"brand"`
+	Model          string     `json:"model"`
+	AndroidVersion string     `json:"androidVersion"`
+	IP             string     `json:"ip"`
+	Port           int        `json:"port"`
+	Workspace      string     `json:"workspace"`
+	ProviderID     int64      `json:"providerId"`
+	Status         string     `json:"status"`
+	LastSeenAt     *time.Time `json:"lastSeenAt,omitempty"`
+	CreatedAt      time.Time  `json:"createdAt"`
+}
+
+type Service struct {
+	db       *store.DB
+	adb      adb.Client
+	bus      *events.Bus
+	baseURL  string // 对外地址，用于 QR 载荷
+	agentURL string // 控制程序下载地址（外部 APK / 配置）
+	now      func() time.Time
+}
+
+func New(db *store.DB, adbc adb.Client, bus *events.Bus, baseURL, agentURL string) *Service {
+	return &Service{db: db, adb: adbc, bus: bus,
+		baseURL: strings.TrimRight(baseURL, "/"), agentURL: agentURL, now: time.Now}
+}
+
+// --- 一次性令牌 ---
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // crypto/rand 失败属于系统级故障，不继续签发令牌
+	}
+	return hex.EncodeToString(b)
+}
+
+func hashToken(plain string) string {
+	h := sha256.Sum256([]byte(plain))
+	return hex.EncodeToString(h[:])
+}
+
+// CreateToken 签发一次性令牌；plain 只在此处返回一次，库里只存 hash。
+func (s *Service) CreateToken(actor, workspace string, providerID int64, ttl time.Duration) (*Token, string, error) {
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	if ttl > 24*time.Hour {
+		ttl = 24 * time.Hour
+	}
+	if strings.TrimSpace(workspace) == "" {
+		workspace = "default"
+	}
+	plain := TokenPrefix + randomHex(24)
+	now := s.now().UTC()
+	t := &Token{ID: 0, Workspace: workspace, ProviderID: providerID, Status: TokenPending,
+		CreatedBy: actor, CreatedAt: now, ExpiresAt: now.Add(ttl)}
+	res, err := s.db.Exec(`INSERT INTO pair_tokens(token_hash,status,workspace,provider_id,created_by,created_at,expires_at)
+		VALUES(?,?,?,?,?,?,?)`, hashToken(plain), TokenPending, workspace, providerID, actor, store.T(now), store.T(t.ExpiresAt))
+	if err != nil {
+		return nil, "", err
+	}
+	t.ID, _ = res.LastInsertId()
+	return t, plain, nil
+}
+
+// EnrollURL / QRPayload 供前端生成二维码；二维码内容就是报名 URL（含平台地址），手机扫码直接打开报名页。
+func (s *Service) EnrollURL(plain string) string { return s.baseURL + "/e/" + plain }
+
+func (s *Service) QRPayload(plain string) string { return s.EnrollURL(plain) }
+
+// ListTokens 令牌列表（不含明文 / hash）。
+func (s *Service) ListTokens() ([]Token, error) {
+	rows, err := s.db.Query(`SELECT id,workspace,provider_id,status,created_by,created_at,expires_at,used_at FROM pair_tokens ORDER BY id DESC LIMIT 100`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Token{}
+	for rows.Next() {
+		var t Token
+		var created, expires string
+		var used sql.NullString
+		if err := rows.Scan(&t.ID, &t.Workspace, &t.ProviderID, &t.Status, &t.CreatedBy, &created, &expires, &used); err != nil {
+			return nil, err
+		}
+		t.CreatedAt, t.ExpiresAt = store.P(created), store.P(expires)
+		t.UsedAt = store.PN(used)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// RevokeToken 吊销未使用的令牌（已使用 / 已吊销的重复调用幂等返回 0）。
+func (s *Service) RevokeToken(id int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE pair_tokens SET status=?, revoked_at=? WHERE id=? AND status=?`,
+		TokenRevoked, store.Now(), id, TokenPending)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// --- 控制程序上报注册 ---
+
+func (s *Service) Register(ctx context.Context, in RegisterInput) (int64, error) {
+	if !strings.HasPrefix(in.Token, TokenPrefix) {
+		return 0, errs.BadRequest("配对令牌不合法")
+	}
+	in.Serial = strings.TrimSpace(in.Serial)
+	if in.Serial == "" {
+		return 0, errs.BadRequest("设备序列号不能为空")
+	}
+	addr, err := normalizeAddr(in)
+	if err != nil {
+		return 0, err
+	}
+	var (
+		tokenID, providerID int64
+		workspace, status   string
+		expires             string
+	)
+	if err := s.db.QueryRow(`SELECT id,workspace,provider_id,status,expires_at FROM pair_tokens WHERE token_hash=?`, hashToken(in.Token)).
+		Scan(&tokenID, &workspace, &providerID, &status, &expires); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, errs.Unauthorized("配对令牌无效")
+		}
+		return 0, err
+	}
+	if status != TokenPending {
+		return 0, errs.BadRequest("配对令牌已使用或已吊销")
+	}
+	if s.now().After(store.P(expires)) {
+		_, _ = s.db.Exec(`UPDATE pair_tokens SET status='expired' WHERE id=?`, tokenID)
+		return 0, errs.BadRequest("配对令牌已过期，请重新生成二维码")
+	}
+	if in.Workspace != "" {
+		workspace = strings.TrimSpace(in.Workspace)
+	}
+	if providerID <= 0 {
+		_ = s.db.QueryRow(`SELECT id FROM providers ORDER BY id LIMIT 1`).Scan(&providerID)
+	}
+	// 原子消费令牌：两条更新在同一事务里，WHERE status='pending' 保证一次性。
+	var devID int64
+	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE pair_tokens SET status=?,used_at=?,used_by=? WHERE id=? AND status=?`,
+			TokenUsed, store.Now(), in.Serial, tokenID, TokenPending)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return errs.BadRequest("配对令牌已使用或已吊销")
+		}
+		host, _, _ := net.SplitHostPort(addr)
+		res, err = tx.Exec(`INSERT INTO wireless_devices(addr,identity,brand,model,android_version,ip,port,workspace,provider_id,token_id,status,last_seen_at,created_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(addr) DO UPDATE SET identity=excluded.identity,brand=excluded.brand,model=excluded.model,
+			  android_version=excluded.android_version,ip=excluded.ip,port=excluded.port,workspace=excluded.workspace,
+			  provider_id=excluded.provider_id,token_id=excluded.token_id,status=excluded.status,last_seen_at=excluded.last_seen_at`,
+			addr, in.Serial, in.Brand, in.Model, in.AndroidVersion, host, portOf(addr), workspace, providerID, tokenID,
+			DevRegistered, store.Now(), store.Now())
+		if err != nil {
+			return err
+		}
+		devID, _ = res.LastInsertId()
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	// 连接失败不回滚注册：记忆下来由重连循环继续尝试。
+	if cerr := s.connect(ctx, addr); cerr != nil {
+		_, _ = s.db.Exec(`UPDATE wireless_devices SET status=? WHERE addr=?`, DevOffline, addr)
+		s.publish("wireless.connect-failed", map[string]any{"addr": addr, "error": cerr.Error()})
+	} else {
+		_, _ = s.db.Exec(`UPDATE wireless_devices SET status=?, last_seen_at=? WHERE addr=?`, DevOnline, store.Now(), addr)
+		s.publish("wireless.registered", map[string]any{"deviceId": devID, "addr": addr, "serial": in.Serial})
+	}
+	return devID, nil
+}
+
+// normalizeAddr 校验并归一化 ip:port；只允许内网地址（含回环，便于本机测试），避免对外乱连。
+func normalizeAddr(in RegisterInput) (string, error) {
+	addr := strings.TrimSpace(in.Addr)
+	if addr == "" {
+		if in.Port <= 0 || in.Port > 65535 {
+			return "", errs.BadRequest("端口必须在 1～65535")
+		}
+		addr = net.JoinHostPort(strings.TrimSpace(in.IP), fmt.Sprint(in.Port))
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", errs.BadRequest("设备地址必须是 ip:port")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", errs.BadRequest("设备 IP 不合法")
+	}
+	if !ip.IsPrivate() && !ip.IsLoopback() {
+		return "", errs.BadRequest("只允许同一内网的无线设备")
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+func (s *Service) connect(ctx context.Context, addr string) error {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.adb.Connect(cctx, addr)
+}
+
+// --- 配对 / USB 转无线 ---
+
+// PairAndConnect Android 11+：adb pair 配对后 adb connect 连接，并记住地址供自动重连。
+func (s *Service) PairAndConnect(ctx context.Context, pairAddr, code, connectAddr string) error {
+	if strings.TrimSpace(pairAddr) == "" || strings.TrimSpace(code) == "" {
+		return errs.BadRequest("配对地址和配对码不能为空")
+	}
+	if strings.TrimSpace(connectAddr) == "" {
+		return errs.BadRequest("连接地址不能为空")
+	}
+	if _, _, err := net.SplitHostPort(strings.TrimSpace(connectAddr)); err != nil {
+		return errs.BadRequest("连接地址必须是 ip:port")
+	}
+	pctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	if err := s.adb.Pair(pctx, strings.TrimSpace(pairAddr), strings.TrimSpace(code)); err != nil {
+		cancel()
+		return errs.BadRequest("配对失败：%s", err.Error())
+	}
+	cancel()
+	if err := s.connect(ctx, connectAddr); err != nil {
+		return errs.BadRequest("配对成功但连接失败：%s", err.Error())
+	}
+	return s.remember(ctx, connectAddr, "", "", "", "", "default", 0)
+}
+
+// TcpipAndConnect Android 10 及以下：USB 一次 adb tcpip 5555，再转无线连接。
+func (s *Service) TcpipAndConnect(ctx context.Context, serial string, port int) (string, error) {
+	serial = strings.TrimSpace(serial)
+	if serial == "" {
+		return "", errs.BadRequest("USB 序列号不能为空")
+	}
+	if port <= 0 {
+		port = 5555
+	}
+	tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	addr, err := s.adb.Tcpip(tctx, serial, port)
+	cancel()
+	if err != nil {
+		return "", errs.BadRequest("开启 TCP 模式失败：%s", err.Error())
+	}
+	if err := s.connect(ctx, addr); err != nil {
+		return "", errs.BadRequest("已开启 TCP 模式但连接失败：%s", err.Error())
+	}
+	if err := s.remember(ctx, addr, serial, "", "", "", "default", 0); err != nil {
+		return "", err
+	}
+	return addr, nil
+}
+
+// remember 记住一条无线连接（幂等）。
+func (s *Service) remember(ctx context.Context, addr, identity, brand, model, android, workspace string, providerID int64) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if workspace == "" {
+		workspace = "default"
+	}
+	_, err = s.db.Exec(`INSERT INTO wireless_devices(addr,identity,brand,model,android_version,ip,port,workspace,provider_id,status,last_seen_at,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(addr) DO UPDATE SET status=excluded.status,last_seen_at=excluded.last_seen_at`,
+		addr, identity, brand, model, android, host, portOf(addr), workspace, providerID, DevOnline, store.Now(), store.Now())
+	return err
+}
+
+func portOf(addr string) int {
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	var n int
+	_, _ = fmt.Sscanf(p, "%d", &n)
+	return n
+}
+
+// --- 记忆设备管理 ---
+
+func (s *Service) ListDevices() ([]Remembered, error) {
+	rows, err := s.db.Query(`SELECT id,addr,identity,brand,model,android_version,ip,port,workspace,provider_id,status,last_seen_at,created_at FROM wireless_devices ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Remembered{}
+	for rows.Next() {
+		var d Remembered
+		var last, created string
+		var lastNull sql.NullString
+		if err := rows.Scan(&d.ID, &d.Addr, &d.Identity, &d.Brand, &d.Model, &d.AndroidVersion, &d.IP, &d.Port,
+			&d.Workspace, &d.ProviderID, &d.Status, &lastNull, &created); err != nil {
+			return nil, err
+		}
+		last = lastNull.String
+		d.LastSeenAt = store.PN(sql.NullString{String: last, Valid: last != ""})
+		d.CreatedAt = store.P(created)
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// SetOffline 平台侧下线：标记离线，不再自动重连（删除记录才会停止重连；下线仅改状态）。
+func (s *Service) SetOffline(id int64) (bool, error) {
+	res, err := s.db.Exec(`UPDATE wireless_devices SET status=? WHERE id=? AND status!=?`, DevOffline, id, DevOffline)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// Forget 删除记忆（连同自动重连）；平台设备记录由 Provider 上报流程自然转离线。
+func (s *Service) Forget(id int64) (bool, error) {
+	res, err := s.db.Exec(`DELETE FROM wireless_devices WHERE id=?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// Reconnect 对所有非 online 的记忆地址重试 adb connect。
+func (s *Service) Reconnect(ctx context.Context) {
+	rows, err := s.db.Query(`SELECT id,addr FROM wireless_devices WHERE status!=? AND addr!=''`, DevOnline)
+	if err != nil {
+		return
+	}
+	type item struct{ id int64; addr string }
+	var todo []item
+	for rows.Next() {
+		var it item
+		if rows.Scan(&it.id, &it.addr) == nil {
+			todo = append(todo, it)
+		}
+	}
+	rows.Close()
+	for _, it := range todo {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.connect(ctx, it.addr); err != nil {
+			_, _ = s.db.Exec(`UPDATE wireless_devices SET status=? WHERE id=?`, DevOffline, it.id)
+			continue
+		}
+		_, _ = s.db.Exec(`UPDATE wireless_devices SET status=?,last_seen_at=? WHERE id=?`, DevOnline, store.Now(), it.id)
+		s.publish("wireless.reconnected", map[string]any{"deviceId": it.id, "addr": it.addr})
+	}
+}
+
+// ReconnectLoop 后台自动重连循环。
+func (s *Service) ReconnectLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.Reconnect(ctx)
+		}
+	}
+}
+
+func (s *Service) publish(kind string, data map[string]any) {
+	if s.bus == nil {
+		return
+	}
+	data["kind"] = kind
+	s.bus.Publish("alert", map[string]any{"level": "info", "kind": kind, "message": kind, "data": data})
+}
+
+// TokenInfo 只读查询令牌状态（报名页展示用，不消费令牌）。
+func (s *Service) TokenInfo(plain string) (*Token, error) {
+	var t Token
+	var created, expires string
+	var used sql.NullString
+	err := s.db.QueryRow(`SELECT id,workspace,provider_id,status,created_by,created_at,expires_at,used_at FROM pair_tokens WHERE token_hash=?`, hashToken(plain)).
+		Scan(&t.ID, &t.Workspace, &t.ProviderID, &t.Status, &t.CreatedBy, &created, &expires, &used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errs.NotFound("配对令牌不存在或已失效")
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.CreatedAt, t.ExpiresAt = store.P(created), store.P(expires)
+	t.UsedAt = store.PN(used)
+	if t.Status == TokenPending && s.now().After(t.ExpiresAt) {
+		t.Status = "expired"
+	}
+	return &t, nil
+}

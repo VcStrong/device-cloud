@@ -4,6 +4,7 @@ import { listGroups } from '../../api/groups.js';
 import { replaceQuery, go } from '../../lib/router.js';
 import { on } from '../../lib/bus.js';
 import { netState } from '../../lib/ws.js';
+import { session } from '../../lib/session.js';
 import { deviceLabel, fmtAgo, PURPOSE_TEXT } from '../../lib/format.js';
 import { unavailableReason, isOnline, heldByMe, statusText } from '../../lib/devices.js';
 import { statusDot } from '../../components/StatusDot.js';
@@ -12,6 +13,7 @@ import { editDevice } from '../../components/DeviceEdit.js';
 import { reserveDialog } from '../../components/ReserveDialog.js';
 import { batchInstallDialog } from '../../components/BatchInstall.js';
 import { toast } from '../../components/Toast.js';
+import { addDeviceDialog } from '../../components/AddDevice.js';
 
 const FILTER_KEYS = ['androidVersion', 'brand', 'status', 'groupId', 'q'];
 const SNAPSHOT_MS = 5000;
@@ -56,6 +58,9 @@ export function DeviceWall(el, { query }) {
   mount(el, h('div.page-wall',
     h('div.filter-bar', selVer, selBrand, selStatus, selGroup, search,
       h('button.btn.btn-ghost.btn-sm', { onclick: clearFilter }, '清空筛选'),
+      ['admin', 'device_admin'].includes(session.user?.role)
+        ? h('button.btn.btn-primary.btn-sm', { onclick: () => addDeviceDialog(load) }, '＋ 添加设备')
+        : null,
       h('div.grow'), summary),
     grid, bar));
 
@@ -136,7 +141,7 @@ export function DeviceWall(el, { query }) {
       const hasFilter = FILTER_KEYS.some((k) => filter[k]);
       mount(grid, hasFilter
         ? emptyView('没有符合筛选条件的设备', h('button.btn', { onclick: clearFilter }, '清空筛选'))
-        : emptyView('还没有设备：用 USB 连上手机并允许调试，30 秒内会出现在这里'));
+        : emptyView('还没有设备：点「＋ 添加设备」无线配对 / 扫码注册，或 USB 连上手机并允许调试'));
       renderBar();
       return;
     }

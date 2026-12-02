@@ -49,7 +49,7 @@ try {
   // ---------------- 设备墙空态（真实 Hub 没有设备）----------------
   await page.goto(BASE + '/#/devices');
   await page.waitForSelector('.state-empty');
-  check('设备墙空态文案', (await page.textContent('.state-empty')).includes('还没有设备：用 USB 连上手机并允许调试，30 秒内会出现在这里'));
+  check('设备墙空态文案', (await page.textContent('.state-empty')).includes('还没有设备') && (await page.textContent('.state-empty')).includes('添加设备'));
   await shot('02-devicewall-empty');
 
   // ---------------- 分组（REQ-005）----------------
@@ -104,7 +104,8 @@ try {
   await page.click('button[type=submit]');
   await page.waitForURL(/#\/jobs\/\d+/);
   check('admin 新建任务', true);
-  await page.goto(BASE + '/#/jobs');
+  // 仅改 hash 时 page.goto 不触发 hashchange（Playwright 同文档导航），直接赋值 hash 才重渲染
+  await page.evaluate(() => { location.hash = '#/jobs'; });
   await page.waitForSelector('td >> text=登录兼容性回归');
   await shot('06-job-list');
   await page.click('tr:has-text("登录兼容性回归") >> text=触发');

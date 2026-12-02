@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -40,6 +41,10 @@ type Client interface {
 	ForwardRemove(ctx context.Context, serial, local string) error
 	Connect(ctx context.Context, addr string) error
 	Reconnect(ctx context.Context, serial string) error
+	// Pair Android 11+ 无线调试配对：addr 是「无线调试 → 使用配对码配对设备」里的 ip:port，code 是 6 位配对码。
+	Pair(ctx context.Context, addr, code string) error
+	// Tcpip Android 10 及以下：在 USB 连接上启用 tcpip 端口，返回可供 Connect 的 ip:port。
+	Tcpip(ctx context.Context, serial string, port int) (string, error)
 	// Command 构造长时间运行的 adb 命令（logcat、scrcpy-server、常驻 shell）。
 	Command(ctx context.Context, serial string, args ...string) *exec.Cmd
 }
@@ -196,6 +201,65 @@ func (e *Exec) Connect(ctx context.Context, addr string) error {
 func (e *Exec) Reconnect(ctx context.Context, serial string) error {
 	_, err := e.run(ctx, serial, "reconnect")
 	return err
+}
+
+// Pair 执行 `adb pair ip:port 123456`（Android 11+ 无线调试配对）。
+func (e *Exec) Pair(ctx context.Context, addr, code string) error {
+	addr = strings.TrimSpace(addr)
+	code = strings.TrimSpace(code)
+	if addr == "" || code == "" {
+		return errors.New("配对地址和配对码不能为空")
+	}
+	b, err := e.run(ctx, "", "pair", addr, code)
+	if err == nil && strings.Contains(strings.ToLower(string(b)), "failed") {
+		return errors.New(strings.TrimSpace(string(b)))
+	}
+	return err
+}
+
+// Tcpip 在 USB 设备上执行 `adb tcpip 5555`，再从 wlan0 取 IP，返回 ip:port。
+func (e *Exec) Tcpip(ctx context.Context, serial string, port int) (string, error) {
+	if port <= 0 || port > 65535 {
+		port = 5555
+	}
+	b, err := e.run(ctx, serial, "tcpip", strconv.Itoa(port))
+	if err != nil {
+		return "", err
+	}
+	if strings.Contains(strings.ToLower(string(b)), "failed") {
+		return "", errors.New(strings.TrimSpace(string(b)))
+	}
+	ip := ""
+	// wlan0 优先；没有则退回任意非回环 IPv4（getprop 兼容老设备）。
+	for _, cmd := range []string{"ip -4 addr show wlan0", "getprop dhcp.wlan0.ipaddress"} {
+		out, oerr := e.run(ctx, serial, "shell", cmd)
+		if oerr != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "inet ") && !strings.HasPrefix(line, "addr:") {
+				continue
+			}
+			for _, f := range strings.Fields(strings.ReplaceAll(line, "addr:", "")) {
+				host := strings.Split(f, "/")[0]
+				if net.ParseIP(host).To4() != nil && !strings.HasPrefix(host, "127.") {
+					ip = host
+					break
+				}
+			}
+			if ip != "" {
+				break
+			}
+		}
+		if ip != "" {
+			break
+		}
+	}
+	if ip == "" {
+		return "", fmt.Errorf("已开启 TCP 模式（端口 %d），但取不到设备 IP，请在手机上查看 Wi-Fi 地址后手动连接", port)
+	}
+	return net.JoinHostPort(ip, strconv.Itoa(port)), nil
 }
 
 // TrackDevices 运行 `adb track-devices`，解析长度前缀的设备列表流。
