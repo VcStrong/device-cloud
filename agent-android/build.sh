@@ -37,5 +37,6 @@ keytool -genkeypair -keystore "$OUT/agent.jks" -storepass android -keypass andro
 "$BT/apksigner" sign --ks "$OUT/agent.jks" --ks-pass pass:android --key-pass pass:android \
   --out "$APK" "$OUT/aligned.apk"
 
+rm -f "$APK.idsig"
 cp "$APK" "$ROOT/internal/agentapk/device-cloud-agent.apk"
 echo "✓ $APK ($(du -h "$APK" | cut -f1))"
