@@ -24,7 +24,7 @@ echo "▶ 构建 Web 控制台"
 if [ -f .kbdeploy/pid ]; then
   old=$(cat .kbdeploy/pid)
   if kill -0 "$old" 2>/dev/null; then
-    echo "停掉上一次的 hub（PID $old）"
+    echo "停掉上一次的 hub（PID ${old}）"
     kill "$old" 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$old" 2>/dev/null || break; sleep 1; done
     kill -KILL "$old" 2>/dev/null || true
@@ -32,7 +32,7 @@ if [ -f .kbdeploy/pid ]; then
   rm -f .kbdeploy/pid
 fi
 
-echo "▶ 后台启动 Hub（端口 $PORT）"
+echo "▶ 后台启动 Hub（端口 ${PORT}）"
 export DC_LISTEN=":$PORT"
 export DC_WEB_DIST="$DIR/web/dist"
 export DC_DATA_DIR="$DIR/data"
