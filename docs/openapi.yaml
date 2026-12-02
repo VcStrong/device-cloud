@@ -16,7 +16,7 @@ info:
       /ws/group-sessions/{id}?token=  同步模式：客户端发 {seq,action}，服务端回 {seq,deviceId,status,message}。(REQ-013)
       /ws/provider  Provider 注册/心跳/指令，Provider Token 鉴权（内部）。(REQ-019)
 servers:
-  - url: http://localhost:8080
+  - url: http://localhost:22555
 security:
   - bearer: []
 tags:

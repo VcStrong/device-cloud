@@ -14,7 +14,7 @@ import (
 )
 
 func main() {
-	hub := flag.String("hub", envOr("DC_HUB_URL", "ws://127.0.0.1:8080/ws/provider"), "Hub 的 Provider WS 地址")
+	hub := flag.String("hub", envOr("DC_HUB_URL", "ws://127.0.0.1:22555/ws/provider"), "Hub 的 Provider WS 地址")
 	token := flag.String("token", os.Getenv("DC_PROVIDER_TOKEN"), "Provider Token（Hub 的 provider_token）")
 	name := flag.String("name", envOr("DC_PROVIDER_NAME", hostname()), "Provider 名称（唯一）")
 	adbPath := flag.String("adb", envOr("DC_ADB", "adb"), "adb 可执行文件")

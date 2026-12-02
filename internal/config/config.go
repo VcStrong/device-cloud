@@ -72,7 +72,7 @@ func (d *Dur) UnmarshalYAML(v *yaml.Node) error {
 
 func Default() *Config {
 	return &Config{
-		Listen:            ":8080",
+		Listen:            ":22555",
 		DataDir:           "data",
 		Timezone:          "Asia/Shanghai",
 		TokenTTL:          Dur{12 * time.Hour},

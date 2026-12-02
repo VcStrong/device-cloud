@@ -9,7 +9,7 @@
 set -euo pipefail
 export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin"
 
-PORT="${KB_DEPLOY_PORT:-${PORT:-8080}}"
+PORT="${KB_DEPLOY_PORT:-${PORT:-22555}}"
 DIR="$PWD"
 
 echo "▶ 构建服务端（cmd/hub、cmd/provider）"

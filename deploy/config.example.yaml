@@ -1,6 +1,6 @@
 # 复制为项目根目录的 config.yaml（可选，不存在时全部用默认值）
-listen: ":8080"
-public_url: "http://192.168.1.10:8080"   # 报告链接 / CI 回调里用
+listen: ":22555"
+public_url: "http://192.168.1.10:22555"   # 报告链接 / CI 回调里用
 data_dir: "data"                          # SQLite、APK 库、证据目录
 web_dist: ""                              # Web 控制台构建产物目录（可选，由 Hub 一起托管）
 timezone: "Asia/Shanghai"                 # cron 用服务器时区

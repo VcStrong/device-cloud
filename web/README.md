@@ -7,7 +7,7 @@
 ```sh
 cd web
 npm install
-DC_HUB=http://localhost:8080 npm run dev   # /api、/ws 代理到 Hub
+DC_HUB=http://localhost:22555 npm run dev   # /api、/ws 代理到 Hub
 npm test                                   # vitest：h264 / 坐标 / http 解包 / WS 退避 / 控制通道重放 …
 npm run build                              # 产物在 web/dist
 ```
