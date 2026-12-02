@@ -8,7 +8,6 @@ import * as api from '../api/wireless.js';
 const TABS = [
   ['qr', '扫码注册'],
   ['pair', '无线配对'],
-  ['tcpip', 'USB 转无线'],
   ['discover', '局域网发现'],
   ['devices', '已注册设备'],
 ];
@@ -41,7 +40,6 @@ export function addDeviceDialog(onChanged) {
     try {
       if (tab === 'qr') return renderQR();
       if (tab === 'pair') return renderPair();
-      if (tab === 'tcpip') return renderTcpip();
       if (tab === 'discover') return renderDiscover();
       return renderDevices();
     } catch (e) {
@@ -67,7 +65,8 @@ export function addDeviceDialog(onChanged) {
     const exp = enrolled?.expiresAt ? new Date(enrolled.expiresAt).toLocaleString() : '';
     mount(content,
       h('div.pad.stack',
-        h('p', '手机扫码后打开报名页 → 安装控制程序 → 自动上报型号 / 系统 / 序列号 / IP 完成注册。'),
+        h('p', '手机上已连 USB 的设备，直接在设备墙勾选后点「一键转无线」即可——平台会自动开无线、装控制程序，不用填设备号。'),
+        h('p', '新手机扫码后打开报名页 → 安装控制程序 → 自动上报型号 / 系统 / 序列号 / IP 完成注册。'),
         enrolled
           ? h('div.stack',
               (() => { const box = h('div.qr-box', { style: { display: 'flex', justifyContent: 'center', padding: '8px', background: '#fff', border: '1px solid var(--line)' } }); box.innerHTML = qrSVG(enrolled.qr, { scale: 4, margin: 2 }); return box; })(),
@@ -101,23 +100,6 @@ export function addDeviceDialog(onChanged) {
       h('label.field', h('span', '配对码'), h('input', { name: 'code', placeholder: '123456', required: true })),
       h('label.field', h('span', '连接地址 ip:port'), h('input', { name: 'connectAddr', placeholder: '192.168.1.42:5555', required: true })),
       h('div.modal-ft.inline', h('button.btn.btn-primary', { type: 'submit' }, '配对并连接'))));
-  }
-
-  function renderTcpip() {
-    mount(content, h('form.form.pad', { onsubmit: async (e) => {
-      e.preventDefault();
-      const fd = new FormData(e.target);
-      try {
-        const r = await api.tcpip({ serial: String(fd.get('serial') || '').trim(), port: Number(fd.get('port')) || 5555 });
-        toast(`已开启无线连接 ${r.addr}`, 'ok');
-        changed();
-        tab = 'devices'; render();
-      } catch (ex) { toastError(ex); }
-    } },
-      h('p.muted', 'Android 10 及以下：先用 USB 连一次并允许调试，这里开启 tcpip 5555 后即可拔线转无线。'),
-      h('label.field', h('span', 'USB 设备序列号'), h('input', { name: 'serial', placeholder: '在设备墙点设备可看序列号', required: true })),
-      h('label.field', h('span', 'TCP 端口'), h('input', { name: 'port', type: 'number', value: '5555', min: '1', max: '65535' })),
-      h('div.modal-ft.inline', h('button.btn.btn-primary', { type: 'submit' }, '开启并连接'))));
   }
 
   async function scan() {

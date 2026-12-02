@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
+	"github.com/VcStrong/device-cloud/internal/agentapk"
 	"github.com/VcStrong/device-cloud/internal/auth"
 	"github.com/VcStrong/device-cloud/internal/errs"
 	"github.com/VcStrong/device-cloud/internal/wireless"
@@ -74,13 +76,13 @@ func (s *Server) wirelessRegister(c *Ctx) (any, error) {
 	if err := decode(c.R, &in); err != nil {
 		return nil, err
 	}
-	deviceID, err := s.Wireless.Register(c.R.Context(), in)
+	res, err := s.Wireless.Register(c.R.Context(), in)
 	if err != nil {
 		return nil, err
 	}
-	c.DeviceID = deviceID
+	c.DeviceID = res.DeviceID
 	c.AuditParams = fmt.Sprintf("serial=%s addr=%s", in.Serial, in.Addr)
-	return map[string]any{"deviceId": deviceID, "status": "registered", "serial": in.Serial}, nil
+	return map[string]any{"deviceId": res.DeviceID, "status": res.Status, "serial": res.Serial, "agentToken": res.AgentToken}, nil
 }
 
 // wirelessPair Android 11+：adb pair 配对码 + adb connect 连接地址。
@@ -185,12 +187,11 @@ func (s *Server) wirelessEnrollPage(c *Ctx) (any, error) {
 		_, _ = c.W.Write([]byte(`<!doctype html><meta charset="utf-8"><title>配对链接已失效</title><h2>配对链接已失效</h2><p>请回到平台「＋ 添加设备」页重新生成二维码。</p>`))
 		return nil, nil
 	}
-	install := ""
-	if s.Cfg.WirelessAgentURL != "" {
-		install = `<p><a class="btn" href="` + html.EscapeString(s.Cfg.WirelessAgentURL) + `">下载并安装控制程序</a></p>`
-	} else {
-		install = `<p class="muted">控制程序安装包地址未配置；请联系管理员在部署目标设置 DC_WIRELESS_AGENT_URL。</p>`
+	agentURL := s.Cfg.WirelessAgentURL
+	if agentURL == "" {
+		agentURL = s.Cfg.PublicBaseURL() + "/api/v1/wireless/agent.apk"
 	}
+	install := `<p><a class="btn" href="` + html.EscapeString(agentURL) + `">下载并安装控制程序</a></p>`
 	c.written = true
 	c.W.Header().Set("Content-Type", "text/html; charset=utf-8")
 	c.W.Header().Set("Cache-Control", "no-store")
@@ -203,5 +204,65 @@ code{background:#f2f2f2;padding:2px 6px;border-radius:4px;word-break:break-all}<
 <pre>POST ` + html.EscapeString(s.Cfg.PublicBaseURL()) + `/api/v1/wireless/register
 {"token":"` + html.EscapeString(plain) + `","serial":"ro.serialno","model":"机型","brand":"品牌","androidVersion":"系统版本","ip":"手机局域网IP","port":5555}</pre>
 <p class="muted">令牌一次性，注册后自动完成设备登记并记住 ip:port，掉线后平台自动重连。请勿把令牌转发给他人。</p>`))
+	return nil, nil
+}
+
+// wirelessUSBToWireless 设备墙勾选后一键转无线：服务端自己解析设备号，逐台 tcpip+connect+装控制程序（REQ-028）。
+func (s *Server) wirelessUSBToWireless(c *Ctx) (any, error) {
+	var in struct {
+		DeviceIDs []int64 `json:"deviceIds"`
+		Port      int     `json:"port"`
+	}
+	if err := decode(c.R, &in); err != nil {
+		return nil, err
+	}
+	results, err := s.Wireless.ConvertUSBToWireless(c.R.Context(), in.DeviceIDs, in.Port)
+	if err != nil {
+		return nil, err
+	}
+	c.AuditParams = fmt.Sprintf("devices=%d ok=%d", len(in.DeviceIDs), countOK(results))
+	return map[string]any{"results": results}, nil
+}
+
+func countOK(rs []wireless.BatchResult) int {
+	n := 0
+	for _, r := range rs {
+		if r.OK {
+			n++
+		}
+	}
+	return n
+}
+
+// wirelessHeartbeat 控制程序常驻心跳（公开，凭注册时下发的 agentToken）。
+func (s *Server) wirelessHeartbeat(c *Ctx) (any, error) {
+	var in wireless.HeartbeatInput
+	if err := decode(c.R, &in); err != nil {
+		return nil, err
+	}
+	if err := s.Wireless.Heartbeat(c.R.Context(), in); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+// wirelessAgentAPK 平台内置控制程序安装包下载。
+func (s *Server) wirelessAgentAPK(c *Ctx) (any, error) {
+	p := s.Cfg.WirelessAgentAPK
+	if p == "" {
+		return nil, errs.NotFound("未配置控制程序")
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		if len(agentapk.APK) == 0 {
+			return nil, errs.NotFound("控制程序安装包不存在")
+		}
+		b = agentapk.APK
+	}
+	c.written = true
+	c.W.Header().Set("Content-Type", "application/vnd.android.package-archive")
+	c.W.Header().Set("Content-Disposition", "attachment; filename=device-cloud-agent.apk")
+	c.W.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	_, _ = c.W.Write(b)
 	return nil, nil
 }

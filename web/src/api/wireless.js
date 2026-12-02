@@ -8,6 +8,8 @@ export const revokeToken = (id) => del(`/wireless/tokens/${id}`);
 export const register = (body) => post('/wireless/register', body);
 export const pair = (body) => post('/wireless/pair', body);
 export const tcpip = (body) => post('/wireless/tcpip', body);
+/** 设备墙勾选后一键转无线：只传 deviceIds，服务端自己解析设备号。 */
+export const usbToWireless = (deviceIds, port = 5555) => post('/wireless/usb-to-wireless', { deviceIds, port });
 export const listRemembered = () => get('/wireless/devices');
 export const offlineRemembered = (id) => post(`/wireless/devices/${id}/offline`);
 export const forgetRemembered = (id) => del(`/wireless/devices/${id}`);

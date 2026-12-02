@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"path/filepath"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -64,6 +65,7 @@ func newEnv(t *testing.T) *env {
 	cfg.AppiumPath = "appium-not-installed-for-test"
 	cfg.ProviderName = "test-provider"
 	cfg.PublicURL = "http://dc.test"
+	cfg.WirelessAgentAPK = filepath.Join("..", "..", "assets", "agent", "device-cloud-agent.apk")
 	db, err := store.Open(cfg.Path("test.db"))
 	if err != nil {
 		t.Fatal(err)

@@ -66,7 +66,8 @@ type Config struct {
 
 	// 无线连接 / 扫码注册（REQ-028）
 	WirelessReconnect Dur    `yaml:"wireless_reconnect"`  // 记忆设备掉线自动重连间隔（默认 30s）
-	WirelessAgentURL  string `yaml:"wireless_agent_url"`  // 手机端控制程序安装包地址；空 = 未配置，报名页只显示说明
+	WirelessAgentURL  string `yaml:"wireless_agent_url"`  // 手机端控制程序安装包地址；空 = 用平台内置 APK
+	WirelessAgentAPK  string `yaml:"wireless_agent_apk"`  // 内置控制程序 APK 路径（一键接入时 adb 安装）
 }
 
 // Dur 支持 "30m" 这类写法。
@@ -108,6 +109,7 @@ func Default() *Config {
 		OutboundAllowPrivate: true,
 		RunQueueTimeout:      Dur{2 * time.Hour},
 		WirelessReconnect:    Dur{30 * time.Second},
+		WirelessAgentAPK:     "assets/agent/device-cloud-agent.apk",
 	}
 }
 
@@ -147,6 +149,7 @@ func Load(path string) (*Config, error) {
 	env("DC_ZENTAO_URL", &c.ZentaoURL)
 	env("DC_JENKINS_URL", &c.JenkinsURL)
 	env("DC_WIRELESS_AGENT_URL", &c.WirelessAgentURL)
+	env("DC_WIRELESS_AGENT_APK", &c.WirelessAgentAPK)
 	if v := os.Getenv("DC_WIRELESS_RECONNECT"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			c.WirelessReconnect = Dur{d}
@@ -162,6 +165,7 @@ func Load(path string) (*Config, error) {
 		c.EmbeddedProvider, _ = strconv.ParseBool(v)
 	}
 	c.ScrcpyPath = resolveAsset(c.ScrcpyPath)
+	c.WirelessAgentAPK = resolveAsset(c.WirelessAgentAPK)
 	if c.ProviderName == "" {
 		h, _ := os.Hostname()
 		c.ProviderName = h

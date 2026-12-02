@@ -12,8 +12,10 @@ import { emptyView, errorView } from '../../components/StateView.js';
 import { editDevice } from '../../components/DeviceEdit.js';
 import { reserveDialog } from '../../components/ReserveDialog.js';
 import { batchInstallDialog } from '../../components/BatchInstall.js';
-import { toast } from '../../components/Toast.js';
+import { toast, toastError } from '../../components/Toast.js';
 import { addDeviceDialog } from '../../components/AddDevice.js';
+import { confirmDialog } from '../../components/Modal.js';
+import { usbToWireless } from '../../api/wireless.js';
 
 const FILTER_KEYS = ['androidVersion', 'brand', 'status', 'groupId', 'q'];
 const SNAPSHOT_MS = 5000;
@@ -226,6 +228,23 @@ export function DeviceWall(el, { query }) {
         `其中 ${bad.length} 台不可用（${bad.slice(0, 3).map((x) => `${deviceLabel(x.d)}：${x.why}`).join('；')}${bad.length > 3 ? ' …' : ''}），会跳过`) : null,
       h('div.grow'),
       h('button.btn', { onclick: guard((list) => go(`/groupctl?devices=${list.map((d) => d.id).join(',')}`)) }, '群控'),
+      ['admin', 'device_admin'].includes(session.user?.role)
+        ? h('button.btn', { onclick: guard(async (list) => {
+            const yes = await confirmDialog({
+              title: '一键转无线',
+              message: `把选中的 ${list.length} 台 USB 设备转为无线？平台会自动开无线、连上并安装控制程序，完成后即可拔线。`,
+            });
+            if (!yes) return;
+            try {
+              const r = await usbToWireless(list.map((d) => d.id));
+              const results = r.results || [];
+              const good = results.filter((x) => x.ok).length;
+              const bad = results.filter((x) => !x.ok).map((x) => x.message).join('；');
+              toast(`已转无线 ${good}/${results.length} 台${bad ? '；' + bad : ''}`, good ? 'ok' : 'warn', 7000);
+              load();
+            } catch (e) { toastError(e); }
+          }) }, '一键转无线')
+        : null,
       h('button.btn', { onclick: guard((list) => batchInstallDialog(list)) }, '批量安装'),
       h('button.btn', { onclick: guard((list) => go(`/groupctl?devices=${list.map((d) => d.id).join(',')}&mode=template`)) }, '批量执行'),
       h('button.btn', { onclick: () => go(`/jobs/new?devices=${sel.map((d) => d.id).join(',')}`) }, '新建测试任务'),

@@ -5,3 +5,4 @@ config.yaml
 *.db-wal
 *.db-shm
 .DS_Store
+/agent-android/build/

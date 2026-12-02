@@ -2,6 +2,7 @@ package api
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/VcStrong/device-cloud/internal/adb/adbtest"
@@ -40,6 +41,21 @@ func TestWirelessEndpoints(t *testing.T) {
 		"androidVersion": "14", "ip": "192.168.1.42", "port": 5555,
 	})
 	e.ok(r)
+	var enrolled struct {
+		AgentToken string `json:"agentToken"`
+	}
+	r.into(t, &enrolled)
+	if enrolled.AgentToken == "" {
+		t.Fatal("register did not return agentToken")
+	}
+
+	// 控制程序心跳
+	r = e.do("POST", "/api/v1/wireless/heartbeat", "", map[string]any{"agentToken": enrolled.AgentToken, "network": "Wi-Fi"})
+	e.ok(r)
+	r = e.do("POST", "/api/v1/wireless/heartbeat", "", map[string]any{"agentToken": "bad"})
+	if r.Status < 400 {
+		t.Fatalf("bad agent token accepted: %d", r.Status)
+	}
 
 	// 一次性：第二次注册失败
 	r = e.do("POST", "/api/v1/wireless/register", "", map[string]any{
@@ -77,7 +93,9 @@ func TestWirelessEndpoints(t *testing.T) {
 	e.fake.Plug(adbtest.Dev{Serial: "S-USB-1"})
 	r = e.do("POST", "/api/v1/wireless/tcpip", e.admin, map[string]any{"serial": "S-USB-1", "port": 5555})
 	e.ok(r)
-	var tcp struct{ Addr string `json:"addr"` }
+	var tcp struct {
+		Addr string `json:"addr"`
+	}
 	r.into(t, &tcp)
 	if tcp.Addr != "192.168.1.50:5555" {
 		t.Fatalf("tcpip addr: %s", tcp.Addr)
@@ -99,6 +117,31 @@ func TestWirelessEndpoints(t *testing.T) {
 	e.ok(r)
 	r = e.do("DELETE", "/api/v1/wireless/devices/"+strconv.FormatInt(id, 10), e.admin, nil)
 	e.ok(r)
+
+	// 平台内置控制程序 APK 可下载
+	r = e.req("GET", "/api/v1/wireless/agent.apk", "", nil, "", nil)
+	if r.Status != 200 || !strings.HasPrefix(string(r.Raw), "PK") || !strings.Contains(r.Header.Get("Content-Type"), "android.package-archive") {
+		t.Fatalf("agent apk download: %d %s %s", r.Status, r.Header.Get("Content-Type"), string(r.Raw)[:20])
+	}
+
+	// 一键转无线：只传 deviceId，不填设备号
+	e.fake.Plug(adbtest.Dev{Serial: "192.168.1.50:5555"})
+	r = e.do("POST", "/api/v1/wireless/usb-to-wireless", e.admin, map[string]any{"deviceIds": []int64{e.deviceID("S1")}})
+	e.ok(r)
+	var batch struct {
+		Results []struct {
+			OK      bool   `json:"ok"`
+			Addr    string `json:"addr"`
+			Message string `json:"message"`
+		} `json:"results"`
+	}
+	r.into(t, &batch)
+	if len(batch.Results) != 1 || !batch.Results[0].OK || batch.Results[0].Addr != "192.168.1.50:5555" {
+		t.Fatalf("batch result: %+v", batch.Results)
+	}
+	if !e.fake.Called("tcpip S1 5555") {
+		t.Fatalf("tcpip not called: %v", e.fake.Calls)
+	}
 }
 
 func contains(s, sub string) bool {

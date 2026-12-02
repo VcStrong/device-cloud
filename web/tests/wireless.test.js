@@ -27,6 +27,12 @@ describe('wireless API', () => {
     expect(calls[0].body.serial).toBe('S1');
   });
 
+  it('一键转无线只传 deviceIds，不填设备号', async () => {
+    await api.usbToWireless([1, 2, 3]);
+    expect(calls[0].url).toBe('/api/v1/wireless/usb-to-wireless');
+    expect(calls[0].body).toEqual({ deviceIds: [1, 2, 3], port: 5555 });
+  });
+
   it('配对 / USB 转无线 / 发现 / 管理', async () => {
     await api.pair({ pairAddr: '1.2.3.4:7135', code: '123456', connectAddr: '1.2.3.4:5555' });
     expect(calls[0].url).toBe('/api/v1/wireless/pair');

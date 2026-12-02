@@ -158,7 +158,8 @@ try {
   const memberToken = await page.evaluate(() => localStorage.getItem('dc.token'));
   const a403 = await api('GET', '/audit-logs', null, memberToken);
   check('member 调审计接口 403', a403.status === 403 && a403.code === 40301);
-  await page.goto(BASE + '/#/jobs');
+  // 同样只改 hash，直接赋值才能触发重渲染（Playwright 同文档导航不发 hashchange）
+  await page.evaluate(() => { location.hash = '#/jobs'; });
   await page.waitForSelector('td >> text=登录兼容性回归');
   check('member 看不到「新建任务」', (await page.$('text=新建任务')) === null);
   await shot('09-member-jobs');

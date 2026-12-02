@@ -96,7 +96,7 @@ func New(cfg *config.Config, db *store.DB, adbc adb.Client) (*Server, error) {
 	})
 	s.KB = kb.New(db, cfg.KBMCPURL, cfg.KBMCPToken)
 	s.Writeback = writeback.New(db, cfg.OutboundAllowPrivate, cfg.ZentaoURL, cfg.JenkinsURL)
-	s.Wireless = wireless.New(db, adbc, s.Bus, cfg.PublicBaseURL(), cfg.WirelessAgentURL)
+	s.Wireless = wireless.New(db, adbc, s.Bus, cfg.PublicBaseURL(), cfg.WirelessAgentURL, cfg.WirelessAgentAPK)
 	if err := s.Auth.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword); err != nil {
 		return nil, fmt.Errorf("初始化管理员失败：%w", err)
 	}
@@ -396,6 +396,9 @@ func (s *Server) routes() {
 	s.handle("GET /api/v1/wireless/discover", opts{perm: auth.PermWireless}, s.wirelessDiscover)
 	s.handle("POST /api/v1/wireless/register", opts{public: true, audit: "wireless.register"}, s.wirelessRegister)
 	s.handle("GET /e/{token}", pub, s.wirelessEnrollPage)
+	s.handle("POST /api/v1/wireless/usb-to-wireless", opts{perm: auth.PermWireless, audit: "wireless.usb-to-wireless"}, s.wirelessUSBToWireless)
+	s.handle("POST /api/v1/wireless/heartbeat", pub, s.wirelessHeartbeat)
+	s.handle("GET /api/v1/wireless/agent.apk", pub, s.wirelessAgentAPK)
 
 	// WebSocket
 	s.mux.HandleFunc("GET /ws/devices/{id}/video", s.wsVideo)

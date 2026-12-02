@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,7 +22,7 @@ func newSvc(t *testing.T) (*Service, *adbtest.Fake) {
 	}
 	t.Cleanup(func() { db.Close() })
 	fake := adbtest.New()
-	return New(db, fake, events.NewBus(), "http://192.168.1.10:22555", ""), fake
+	return New(db, fake, events.NewBus(), "http://192.168.1.10:22555", "", filepath.Join("..", "..", "assets", "agent", "device-cloud-agent.apk")), fake
 }
 
 func TestTokenOneTimeAndExpiry(t *testing.T) {
@@ -41,12 +43,12 @@ func TestTokenOneTimeAndExpiry(t *testing.T) {
 	}
 	in := RegisterInput{Token: plain, Serial: "S-WIFI-1", Model: "Pixel 7", Brand: "Google",
 		AndroidVersion: "14", IP: "192.168.1.42", Port: 5555}
-	id, err := s.Register(context.Background(), in)
+	res, err := s.Register(context.Background(), in)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id <= 0 {
-		t.Fatalf("bad device id %d", id)
+	if res.DeviceID <= 0 || res.AgentToken == "" {
+		t.Fatalf("bad register result %+v", res)
 	}
 	if !fake.Called("connect 192.168.1.42:5555") {
 		t.Fatalf("adb connect not called: %v", fake.Calls)
@@ -65,7 +67,50 @@ func TestTokenOneTimeAndExpiry(t *testing.T) {
 	if len(devs) != 1 || devs[0].Status != DevOnline || devs[0].ProviderID != 1 || devs[0].Workspace != "lab" {
 		t.Fatalf("remembered: %+v", devs)
 	}
-	// 默认工作空间 / 非空密码不相关，验证 serial 由业务侧脱敏
+	// 控制程序心跳：令牌有效 → 更新时间；无效 → 拒绝
+	if err := s.Heartbeat(context.Background(), HeartbeatInput{AgentToken: res.AgentToken, IP: "192.168.1.42", Network: "Wi-Fi"}); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	if err := s.Heartbeat(context.Background(), HeartbeatInput{AgentToken: "bad"}); err == nil {
+		t.Fatal("invalid agent token should fail")
+	}
+}
+
+func TestConvertUSBToWireless(t *testing.T) {
+	s, fake := newSvc(t)
+	// 一台 USB 在线设备 + 一台已经是无线 + 一台离线
+	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S1','S1','online',1,?)`, store.Now())
+	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S2','192.168.1.60:5555','online',1,?)`, store.Now())
+	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S3','S3','offline',1,?)`, store.Now())
+	// adb tcpip 需要 USB 设备在线；install 需要目标地址已上线
+	fake.Plug(adbtest.Dev{Serial: "S1"})
+	fake.Plug(adbtest.Dev{Serial: "192.168.1.50:5555"})
+	results, err := s.ConvertUSBToWireless(context.Background(), []int64{1, 2, 3}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 3 || !results[0].OK || results[0].Addr != "192.168.1.50:5555" {
+		t.Fatalf("batch results: %+v", results)
+	}
+	if results[1].OK || results[2].OK {
+		t.Fatalf("wireless/offline devices should be skipped: %+v", results)
+	}
+	if !fake.Called("tcpip S1 5555") || !fake.Called("connect 192.168.1.50:5555") || !fake.Called("install 192.168.1.50:5555") {
+		t.Fatalf("adb calls missing: %v", fake.Calls)
+	}
+	found := false
+	for _, c := range fake.Calls {
+		if strings.Contains(c, "am start -n com.vcstrong.devicecloud.agent/.MainActivity") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("agent not launched: %v", fake.Calls)
+	}
+	devs, _ := s.ListDevices()
+	if len(devs) != 1 || devs[0].Addr != "192.168.1.50:5555" {
+		t.Fatalf("not remembered: %+v", devs)
+	}
 }
 
 func TestRevokeAndForget(t *testing.T) {
@@ -148,8 +193,8 @@ func TestParseMDNSResponse(t *testing.T) {
 	rr := func(name string, typ uint16, rd []byte) {
 		writeName(&b, name)
 		_ = binary.Write(&b, binary.BigEndian, typ)
-		_ = binary.Write(&b, binary.BigEndian, uint16(1))    // IN
-		_ = binary.Write(&b, binary.BigEndian, uint32(120))  // TTL
+		_ = binary.Write(&b, binary.BigEndian, uint16(1))   // IN
+		_ = binary.Write(&b, binary.BigEndian, uint32(120)) // TTL
 		_ = binary.Write(&b, binary.BigEndian, uint16(len(rd)))
 		b.Write(rd)
 	}

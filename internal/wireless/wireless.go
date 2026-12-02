@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/VcStrong/device-cloud/internal/adb"
+	"github.com/VcStrong/device-cloud/internal/agentapk"
 	"github.com/VcStrong/device-cloud/internal/errs"
 	"github.com/VcStrong/device-cloud/internal/events"
 	"github.com/VcStrong/device-cloud/internal/store"
@@ -38,14 +40,22 @@ const TokenPrefix = "DCW-"
 
 // Token 一次性配对令牌（回复给前端；明文只返回一次）。
 type Token struct {
-	ID          int64     `json:"id"`
-	Workspace   string    `json:"workspace"`
-	ProviderID  int64     `json:"providerId"`
-	Status      string    `json:"status"`
-	CreatedBy   string    `json:"createdBy"`
-	CreatedAt   time.Time `json:"createdAt"`
-	ExpiresAt   time.Time `json:"expiresAt"`
-	UsedAt      *time.Time `json:"usedAt,omitempty"`
+	ID         int64      `json:"id"`
+	Workspace  string     `json:"workspace"`
+	ProviderID int64      `json:"providerId"`
+	Status     string     `json:"status"`
+	CreatedBy  string     `json:"createdBy"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	ExpiresAt  time.Time  `json:"expiresAt"`
+	UsedAt     *time.Time `json:"usedAt,omitempty"`
+}
+
+// RegisterResult 注册结果：agentToken 给控制程序做常驻心跳（只返回一次，库里存 hash）。
+type RegisterResult struct {
+	DeviceID   int64  `json:"deviceId"`
+	Status     string `json:"status"`
+	Serial     string `json:"serial"`
+	AgentToken string `json:"agentToken"`
 }
 
 // RegisterInput 手机端控制程序上报注册。
@@ -79,17 +89,18 @@ type Remembered struct {
 }
 
 type Service struct {
-	db       *store.DB
-	adb      adb.Client
-	bus      *events.Bus
-	baseURL  string // 对外地址，用于 QR 载荷
-	agentURL string // 控制程序下载地址（外部 APK / 配置）
-	now      func() time.Time
+	db           *store.DB
+	adb          adb.Client
+	bus          *events.Bus
+	baseURL      string // 对外地址，用于 QR 载荷
+	agentURL     string // 控制程序下载地址（外部 APK / 配置）
+	agentAPKPath string // 平台内置控制程序 APK（一键接入时 adb 安装）
+	now          func() time.Time
 }
 
-func New(db *store.DB, adbc adb.Client, bus *events.Bus, baseURL, agentURL string) *Service {
+func New(db *store.DB, adbc adb.Client, bus *events.Bus, baseURL, agentURL, agentAPKPath string) *Service {
 	return &Service{db: db, adb: adbc, bus: bus,
-		baseURL: strings.TrimRight(baseURL, "/"), agentURL: agentURL, now: time.Now}
+		baseURL: strings.TrimRight(baseURL, "/"), agentURL: agentURL, agentAPKPath: agentAPKPath, now: time.Now}
 }
 
 // --- 一次性令牌 ---
@@ -171,17 +182,17 @@ func (s *Service) RevokeToken(id int64) (bool, error) {
 
 // --- 控制程序上报注册 ---
 
-func (s *Service) Register(ctx context.Context, in RegisterInput) (int64, error) {
+func (s *Service) Register(ctx context.Context, in RegisterInput) (*RegisterResult, error) {
 	if !strings.HasPrefix(in.Token, TokenPrefix) {
-		return 0, errs.BadRequest("配对令牌不合法")
+		return nil, errs.BadRequest("配对令牌不合法")
 	}
 	in.Serial = strings.TrimSpace(in.Serial)
 	if in.Serial == "" {
-		return 0, errs.BadRequest("设备序列号不能为空")
+		return nil, errs.BadRequest("设备序列号不能为空")
 	}
 	addr, err := normalizeAddr(in)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	var (
 		tokenID, providerID int64
@@ -191,16 +202,16 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (int64, error)
 	if err := s.db.QueryRow(`SELECT id,workspace,provider_id,status,expires_at FROM pair_tokens WHERE token_hash=?`, hashToken(in.Token)).
 		Scan(&tokenID, &workspace, &providerID, &status, &expires); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return 0, errs.Unauthorized("配对令牌无效")
+			return nil, errs.Unauthorized("配对令牌无效")
 		}
-		return 0, err
+		return nil, err
 	}
 	if status != TokenPending {
-		return 0, errs.BadRequest("配对令牌已使用或已吊销")
+		return nil, errs.BadRequest("配对令牌已使用或已吊销")
 	}
 	if s.now().After(store.P(expires)) {
 		_, _ = s.db.Exec(`UPDATE pair_tokens SET status='expired' WHERE id=?`, tokenID)
-		return 0, errs.BadRequest("配对令牌已过期，请重新生成二维码")
+		return nil, errs.BadRequest("配对令牌已过期，请重新生成二维码")
 	}
 	if in.Workspace != "" {
 		workspace = strings.TrimSpace(in.Workspace)
@@ -208,6 +219,7 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (int64, error)
 	if providerID <= 0 {
 		_ = s.db.QueryRow(`SELECT id FROM providers ORDER BY id LIMIT 1`).Scan(&providerID)
 	}
+	agentToken := randomHex(24)
 	// 原子消费令牌：两条更新在同一事务里，WHERE status='pending' 保证一次性。
 	var devID int64
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
@@ -221,13 +233,14 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (int64, error)
 			return errs.BadRequest("配对令牌已使用或已吊销")
 		}
 		host, _, _ := net.SplitHostPort(addr)
-		res, err = tx.Exec(`INSERT INTO wireless_devices(addr,identity,brand,model,android_version,ip,port,workspace,provider_id,token_id,status,last_seen_at,created_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+		res, err = tx.Exec(`INSERT INTO wireless_devices(addr,identity,brand,model,android_version,ip,port,workspace,provider_id,token_id,status,last_seen_at,created_at,agent_token_hash)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(addr) DO UPDATE SET identity=excluded.identity,brand=excluded.brand,model=excluded.model,
 			  android_version=excluded.android_version,ip=excluded.ip,port=excluded.port,workspace=excluded.workspace,
-			  provider_id=excluded.provider_id,token_id=excluded.token_id,status=excluded.status,last_seen_at=excluded.last_seen_at`,
+			  provider_id=excluded.provider_id,token_id=excluded.token_id,status=excluded.status,last_seen_at=excluded.last_seen_at,
+			  agent_token_hash=excluded.agent_token_hash`,
 			addr, in.Serial, in.Brand, in.Model, in.AndroidVersion, host, portOf(addr), workspace, providerID, tokenID,
-			DevRegistered, store.Now(), store.Now())
+			DevRegistered, store.Now(), store.Now(), hashToken(agentToken))
 		if err != nil {
 			return err
 		}
@@ -235,17 +248,19 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (int64, error)
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	// 连接失败不回滚注册：记忆下来由重连循环继续尝试。
+	devStatus := DevOnline
 	if cerr := s.connect(ctx, addr); cerr != nil {
+		devStatus = DevOffline
 		_, _ = s.db.Exec(`UPDATE wireless_devices SET status=? WHERE addr=?`, DevOffline, addr)
 		s.publish("wireless.connect-failed", map[string]any{"addr": addr, "error": cerr.Error()})
 	} else {
 		_, _ = s.db.Exec(`UPDATE wireless_devices SET status=?, last_seen_at=? WHERE addr=?`, DevOnline, store.Now(), addr)
 		s.publish("wireless.registered", map[string]any{"deviceId": devID, "addr": addr, "serial": in.Serial})
 	}
-	return devID, nil
+	return &RegisterResult{DeviceID: devID, Status: devStatus, Serial: in.Serial, AgentToken: agentToken}, nil
 }
 
 // normalizeAddr 校验并归一化 ip:port；只允许内网地址（含回环，便于本机测试），避免对外乱连。
@@ -403,7 +418,10 @@ func (s *Service) Reconnect(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	type item struct{ id int64; addr string }
+	type item struct {
+		id   int64
+		addr string
+	}
 	var todo []item
 	for rows.Next() {
 		var it item
@@ -469,4 +487,156 @@ func (s *Service) TokenInfo(plain string) (*Token, error) {
 		t.Status = "expired"
 	}
 	return &t, nil
+}
+
+// --- 一键转无线 / 控制程序心跳（REQ-028 简化）---
+
+// BatchResult 批量转无线逐台结果。
+type BatchResult struct {
+	DeviceID int64  `json:"deviceId"`
+	Serial   string `json:"serial,omitempty"`
+	Addr     string `json:"addr,omitempty"`
+	OK       bool   `json:"ok"`
+	Message  string `json:"message"`
+}
+
+// agentAPKFile 优先用配置的路径；找不到时用编进二进制的内置 APK（写到临时文件供 adb install）。
+func (s *Service) agentAPKFile() (string, func(), error) {
+	if s.agentAPKPath != "" {
+		if _, err := os.Stat(s.agentAPKPath); err == nil {
+			return s.agentAPKPath, func() {}, nil
+		}
+	}
+	if len(agentapk.APK) == 0 {
+		return "", func() {}, errs.NotFound("控制程序安装包不存在")
+	}
+	f, err := os.CreateTemp("", "dc-agent-*.apk")
+	if err != nil {
+		return "", func() {}, err
+	}
+	if _, err := f.Write(agentapk.APK); err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return "", func() {}, err
+	}
+	_ = f.Close()
+	return f.Name(), func() { _ = os.Remove(f.Name()) }, nil
+}
+
+// ConvertUSBToWireless 按设备墙勾选的 deviceIds 在服务端解析 adbSerial（用户不用填/找设备号），
+// 逐台：adb tcpip → adb connect → adb install 内置控制程序 → 拉起并注册 → 记住地址。
+// 单台失败不影响其他设备。
+func (s *Service) ConvertUSBToWireless(ctx context.Context, deviceIDs []int64, port int) ([]BatchResult, error) {
+	if len(deviceIDs) == 0 {
+		return nil, errs.BadRequest("请先勾选设备")
+	}
+	if len(deviceIDs) > 50 {
+		deviceIDs = deviceIDs[:50]
+	}
+	if port <= 0 || port > 65535 {
+		port = 5555
+	}
+	out := make([]BatchResult, 0, len(deviceIDs))
+	for _, id := range deviceIDs {
+		r := BatchResult{DeviceID: id}
+		var usb, serial, conn string
+		var providerID int64
+		if err := s.db.QueryRow(`SELECT adb_serial,serial,conn_state,provider_id FROM devices WHERE id=?`, id).
+			Scan(&usb, &serial, &conn, &providerID); err != nil {
+			r.Message = "设备不存在"
+			out = append(out, r)
+			continue
+		}
+		r.Serial = serial
+		if conn != "online" {
+			r.Message = "设备不在线"
+			out = append(out, r)
+			continue
+		}
+		if strings.Contains(usb, ":") {
+			r.Message = "已是无线连接"
+			out = append(out, r)
+			continue
+		}
+		tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		addr, err := s.adb.Tcpip(tctx, usb, port)
+		cancel()
+		if err != nil {
+			r.Message = "开启 TCP 模式失败：" + err.Error()
+			out = append(out, r)
+			continue
+		}
+		if err := s.connect(ctx, addr); err != nil {
+			r.Message = "无线连接失败：" + err.Error()
+			out = append(out, r)
+			continue
+		}
+		r.Addr = addr
+		installed := ""
+		apkPath, cleanup, aerr := s.agentAPKFile()
+		if aerr == nil {
+			defer cleanup()
+			ictx, icancel := context.WithTimeout(ctx, 120*time.Second)
+			o, ierr := s.adb.Install(ictx, addr, apkPath, true)
+			icancel()
+			if reason := adb.InstallFailure(o); reason != "" {
+				installed = "；控制程序安装失败：" + reason
+			} else if ierr != nil {
+				installed = "；控制程序安装失败：" + ierr.Error()
+			} else {
+				installed = "；已装控制程序"
+				// 拉起控制程序，传入平台地址 / 一次性令牌 / 设备序列号，让它自动注册并常驻心跳
+				_, plain, terr := s.CreateToken("usb-to-wireless", "default", providerID, 10*time.Minute)
+				if terr == nil {
+					q := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "") + "'" }
+					lctx, lcancel := context.WithTimeout(ctx, 8*time.Second)
+					_, _, _ = s.adb.Shell(lctx, addr, "am start -n com.vcstrong.devicecloud.agent/.MainActivity --es url "+q(s.baseURL)+" --es token "+q(plain)+" --es serial "+q(serial))
+					lcancel()
+				}
+			}
+		}
+		if err := s.remember(ctx, addr, serial, "", "", "", "default", providerID); err != nil {
+			r.Message = "已连接但记住设备失败：" + err.Error()
+			out = append(out, r)
+			continue
+		}
+		r.OK = true
+		r.Message = "一键转无线成功" + installed
+		s.publish("wireless.usb-converted", map[string]any{"deviceId": id, "addr": addr})
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// HeartbeatInput 控制程序常驻心跳。
+type HeartbeatInput struct {
+	AgentToken string `json:"agentToken"`
+	IP         string `json:"ip"`
+	Network    string `json:"network"`
+	Battery    int    `json:"battery"`
+	Charging   bool   `json:"charging"`
+}
+
+// Heartbeat 凭注册时下发的一次性 agentToken 更新在线时间；token 不落明文。
+func (s *Service) Heartbeat(ctx context.Context, in HeartbeatInput) error {
+	if in.AgentToken == "" {
+		return errs.BadRequest("agentToken 不能为空")
+	}
+	var id int64
+	if err := s.db.QueryRow(`SELECT id FROM wireless_devices WHERE agent_token_hash=?`, hashToken(in.AgentToken)).Scan(&id); err != nil {
+		return errs.Unauthorized("设备令牌无效")
+	}
+	sets := []string{"last_seen_at=?", "status=?"}
+	args := []any{store.Now(), DevOnline}
+	if in.IP != "" && net.ParseIP(in.IP) != nil {
+		sets = append(sets, "ip=?")
+		args = append(args, in.IP)
+	}
+	if in.Network != "" {
+		sets = append(sets, "network=?")
+		args = append(args, in.Network)
+	}
+	args = append(args, id)
+	_, err := s.db.Exec(`UPDATE wireless_devices SET `+strings.Join(sets, ",")+` WHERE id=?`, args...)
+	return err
 }
