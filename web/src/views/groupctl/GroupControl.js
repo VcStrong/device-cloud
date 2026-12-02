@@ -10,6 +10,7 @@ import { deviceLabel, fmtTime } from '../../lib/format.js';
 import { unavailableReason } from '../../lib/devices.js';
 import { statusDot } from '../../components/StatusDot.js';
 import { openModal, confirmDialog, formDialog } from '../../components/Modal.js';
+import { aiGenerate, aiConfirm } from '../../api/m3m4.js';
 import { toast, toastError } from '../../components/Toast.js';
 import { loadingView, errorView, emptyView } from '../../components/StateView.js';
 import { apkPicker } from '../../components/ApkPicker.js';
@@ -254,7 +255,8 @@ export function GroupControl(el, { query }) {
       h('div.panel-title', '模板'),
       h('div.row',
         h('span.grow', st.template ? `${st.template.name} · v${st.template.version}${st.template.dirty ? '（已修改）' : ''}` : h('span.muted', '未加载模板')),
-        h('button.btn.btn-xs', { onclick: templateDialog }, '加载模板')),
+        h('button.btn.btn-xs', { onclick: templateDialog }, '加载模板'),
+        h('button.btn.btn-xs', { onclick: aiStepsDialog }, 'AI 生成')),
       h('div.panel-title', `步骤序列（${st.steps.length}）`),
       stepsEl,
       st.steps.length ? h('button.btn.btn-xs.btn-ghost', { onclick: () => { st.steps = []; dirty(); } }, '清空步骤') : null,
@@ -303,6 +305,30 @@ export function GroupControl(el, { query }) {
   }
 
   // ---------- 模板（REQ-014）----------
+  // AI 生成步骤：自然语言 → 待确认 → 人工确认后才加入序列（REQ-025）
+  async function aiStepsDialog() {
+    if (locked()) { toast('会话执行中不能改步骤', 'warn'); return; }
+    const v = await formDialog({
+      title: 'AI 生成测试步骤',
+      fields: [{ name: 'prompt', label: '描述要做什么', type: 'textarea', required: true,
+        placeholder: '每行一步，例如：\n点击(0.5,0.3)\n等待2秒\n输入“测试123”\n返回\n截图' }],
+      submit: async (vals) => {
+        const r = await aiGenerate(vals.prompt);
+        if (r.unknown?.length) toast(`有 ${r.unknown.length} 行未识别，已忽略`, 'warn', 6000);
+        const ok = await confirmDialog({
+          title: '确认 use AI 生成的步骤',
+          message: `生成 ${r.steps.length} 步：${r.steps.map((x) => x.type).join(' → ')}。确认后才加入序列并执行。`,
+        });
+        if (!ok) return;
+        if (r.id) await aiConfirm(r.id);
+        st.steps = r.steps;
+        dirty();
+        toast(`已加入 ${r.steps.length} 步（需人工确认后才能执行）`, 'ok');
+      },
+    });
+    void v;
+  }
+
   async function templateDialog() {
     const body = h('div', loadingView());
     const m = openModal({ title: '群控模板', wide: true, body });

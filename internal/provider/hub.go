@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -372,4 +373,50 @@ func (r *remoteClient) Reconnect(ctx context.Context, serial string) error {
 }
 func (r *remoteClient) Command(ctx context.Context, serial string, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, "sh", "-c", "echo '远程 Provider 暂不支持该操作' >&2; exit 1")
+}
+
+// ProviderNode Provider 节点视图（REQ-023 M3 多 Provider）。
+type ProviderNode struct {
+	ProviderInfo
+	Healthy bool   `json:"healthy"`
+	Role    string `json:"role"` // local | remote
+}
+
+// Nodes 节点列表 + 健康标记（近 30 秒有心跳为健康）。
+func (h *Hub) Nodes() []ProviderNode {
+	ps := h.Providers()
+	out := make([]ProviderNode, 0, len(ps))
+	for _, p := range ps {
+		healthy := p.Status == "online" && p.LastSeenAt != nil && time.Since(*p.LastSeenAt) < 30*time.Second
+		role := "remote"
+		// 内置 Provider 名匹配本机 hostname 的视为 local（仅用于展示，不影响权限）
+		if hostname, _ := os.Hostname(); hostname != "" && p.Name == hostname {
+			role = "local"
+		}
+		out = append(out, ProviderNode{ProviderInfo: p, Healthy: healthy, Role: role})
+	}
+	return out
+}
+
+// Evict 摘除节点：断开连接、清客户端、名下设备标离线、租约走宽限期（REQ-023）。
+func (h *Hub) Evict(id int64) error {
+	h.mu.Lock()
+	pc := h.conns[id]
+	if pc != nil {
+		delete(h.conns, id)
+	}
+	h.mu.Unlock()
+	if pc != nil {
+		pc.c.Close(websocket.StatusGoingAway, "节点被摘除")
+		pc.failPending()
+	}
+	h.dev.SetClient(id, nil)
+	h.dev.ProviderOffline(id)
+	_, err := h.db.Exec(`UPDATE providers SET status='offline' WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	h.audit.Log(nil, "", "provider.evict", 0, fmt.Sprintf("providerId=%d", id), "ok")
+	h.bus.Publish("alert", map[string]any{"level": "warn", "kind": "provider.evicted", "message": fmt.Sprintf("Provider %d 已被摘除", id)})
+	return nil
 }

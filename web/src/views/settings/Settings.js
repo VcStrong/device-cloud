@@ -7,6 +7,7 @@ import { ApksTab } from './apks.js';
 import { UsersTab, TokensTab } from './users.js';
 import { AuditTab } from './audit.js';
 import { HealthTab } from './health.js';
+import { SecurityTab, RolesTab, LinkNodesTab, AIMcpTab } from './advanced.js';
 
 const TABS = [
   { key: 'reservations', text: '预约', view: ReservationsTab },
@@ -16,6 +17,10 @@ const TABS = [
   { key: 'tokens', text: 'API Token', view: TokensTab, admin: true },
   { key: 'audit', text: '审计', view: AuditTab, admin: true },
   { key: 'health', text: '系统状态', view: HealthTab },
+  { key: 'security', text: '账号安全', view: SecurityTab },
+  { key: 'roles', text: '角色与空间', view: RolesTab, admin: true },
+  { key: 'link', text: '链路与节点', view: LinkNodesTab },
+  { key: 'ai', text: 'AI/MCP/KB', view: AIMcpTab, admin: true },
 ];
 
 /** 系统设置（REQ-001 / REQ-007 / REQ-012 / REQ-018） */

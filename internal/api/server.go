@@ -23,6 +23,8 @@ import (
 	"github.com/VcStrong/device-cloud/internal/events"
 	"github.com/VcStrong/device-cloud/internal/groupctl"
 	"github.com/VcStrong/device-cloud/internal/lease"
+	"github.com/VcStrong/device-cloud/internal/kb"
+	"github.com/VcStrong/device-cloud/internal/writeback"
 	"github.com/VcStrong/device-cloud/internal/netguard"
 	"github.com/VcStrong/device-cloud/internal/provider"
 	"github.com/VcStrong/device-cloud/internal/report"
@@ -50,6 +52,8 @@ type Server struct {
 	Group     *groupctl.Service
 	Scheduler *scheduler.Service
 	ADB       adb.Client
+	KB        *kb.Service       // M4 KB 适配层
+	Writeback *writeback.Service // M4 报告回写
 
 	mux     *http.ServeMux
 	trusted []*net.IPNet
@@ -88,6 +92,8 @@ func New(cfg *config.Config, db *store.DB, adbc adb.Client) (*Server, error) {
 		EnvPassthrough: cfg.JobEnvPassthrough, QueueTimeout: cfg.RunQueueTimeout.Duration, Grace: cfg.LeaseGrace.Duration,
 		HTTPClient: netguard.Client(cfg.OutboundAllowPrivate, 10*time.Second),
 	})
+	s.KB = kb.New(db, cfg.KBMCPURL, cfg.KBMCPToken)
+	s.Writeback = writeback.New(db, cfg.OutboundAllowPrivate, cfg.ZentaoURL, cfg.JenkinsURL)
 	if err := s.Auth.EnsureAdmin(cfg.AdminUser, cfg.AdminPassword); err != nil {
 		return nil, fmt.Errorf("初始化管理员失败：%w", err)
 	}
@@ -141,6 +147,7 @@ func (s *Server) Handler() http.Handler { return s.recoverMW(s.cors(s.mux)) }
 type opts struct {
 	public bool
 	admin  bool
+	perm   string // 权限点（RBAC，REQ-021）；非空时校验，admin 恒定通过
 	audit  string // 非空时自动记审计
 }
 
@@ -173,13 +180,11 @@ func (s *Server) handle(pattern string, o opts, h handler) {
 			r = r.WithContext(auth.With(r.Context(), p))
 			c.R = r
 			if o.admin && !p.IsAdmin() {
-				// member 调 admin 接口：403 并写审计（REQ-001）
-				action := o.audit
-				if action == "" {
-					action = r.Method + " " + r.URL.Path
-				}
-				s.Audit.Log(p, c.IP, "denied:"+action, 0, r.Method+" "+r.URL.Path, "403 需要管理员权限")
-				writeErr(w, errs.Forbidden("需要管理员权限"))
+				s.denied(c, w, r, o.audit, "需要管理员权限")
+				return
+			}
+			if o.perm != "" && !p.IsAdmin() && !auth.Can(p.Role, o.perm) {
+				s.denied(c, w, r, o.audit, "没有权限："+o.perm)
 				return
 			}
 		}
@@ -205,6 +210,14 @@ func (s *Server) handle(pattern string, o opts, h handler) {
 		}
 		writeOK(w, c.Status, data)
 	})
+}
+
+func (s *Server) denied(c *Ctx, w http.ResponseWriter, r *http.Request, auditAction, msg string) {
+	if auditAction == "" {
+		auditAction = r.Method + " " + r.URL.Path
+	}
+	s.Audit.Log(c.P, c.IP, "denied:"+auditAction, 0, r.Method+" "+r.URL.Path, "403 "+msg)
+	writeErr(w, errs.Forbidden("%s", msg))
 }
 
 func bearer(r *http.Request) string {
@@ -278,6 +291,13 @@ func (s *Server) routes() {
 	s.handle("GET /api/v1/tokens", admin, s.listTokens)
 	s.handle("POST /api/v1/tokens", opts{admin: true, audit: "token.create"}, s.createToken)
 	s.handle("DELETE /api/v1/tokens/{id}", opts{admin: true, audit: "token.delete"}, s.deleteToken)
+	// M3 权限审计（REQ-021）
+	s.handle("POST /api/v1/auth/password", user, s.changePassword)
+	s.handle("PUT /api/v1/users/{id}/password", opts{admin: true, audit: "user.password.reset"}, s.resetPassword)
+	s.handle("PATCH /api/v1/users/{id}", opts{admin: true, audit: "user.update"}, s.updateUser)
+	s.handle("POST /api/v1/auth/rotate-key", opts{admin: true, audit: "auth.key.rotate"}, s.rotateKey)
+	s.handle("POST /api/v1/tokens/{id}/rotate", opts{admin: true, audit: "token.rotate"}, s.rotateToken)
+	s.handle("GET /api/v1/workspaces", user, s.workspaces)
 
 	// devices（REQ-002～005、008～011）
 	s.handle("GET /api/v1/devices", user, s.listDevices)
@@ -301,9 +321,9 @@ func (s *Server) routes() {
 
 	// leases / reservations（REQ-006、007）
 	s.handle("GET /api/v1/leases", user, s.listLeases)
-	s.handle("POST /api/v1/leases", user, s.acquire)
-	s.handle("POST /api/v1/leases/{id}", user, s.renew)
-	s.handle("DELETE /api/v1/leases/{id}", user, s.release)
+	s.handle("POST /api/v1/leases", opts{perm: "lease"}, s.acquire)
+	s.handle("POST /api/v1/leases/{id}", opts{perm: "lease"}, s.renew)
+	s.handle("DELETE /api/v1/leases/{id}", opts{perm: "lease"}, s.release)
 	s.handle("GET /api/v1/reservations", user, s.listReservations)
 	s.handle("POST /api/v1/reservations", user, s.reserve)
 	s.handle("DELETE /api/v1/reservations/{id}", user, s.cancelReservation)
@@ -316,10 +336,10 @@ func (s *Server) routes() {
 	s.handle("GET /api/v1/batch/{id}", user, s.getBatch)
 
 	// groupctl / templates（REQ-013、014）
-	s.handle("POST /api/v1/group-sessions", user, s.createGroupSession)
+	s.handle("POST /api/v1/group-sessions", opts{perm: "groupctl"}, s.createGroupSession)
 	s.handle("GET /api/v1/group-sessions/{id}", user, s.getGroupSession)
-	s.handle("DELETE /api/v1/group-sessions/{id}", user, s.endGroupSession)
-	s.handle("POST /api/v1/group-sessions/{id}/execute", user, s.executeGroup)
+	s.handle("DELETE /api/v1/group-sessions/{id}", opts{perm: "groupctl"}, s.endGroupSession)
+	s.handle("POST /api/v1/group-sessions/{id}/execute", opts{perm: "groupctl"}, s.executeGroup)
 	s.handle("GET /api/v1/templates", user, s.listTemplates)
 	s.handle("POST /api/v1/templates", opts{audit: "template.create"}, s.createTemplate)
 	s.handle("GET /api/v1/templates/{id}", user, s.getTemplate)
@@ -332,7 +352,7 @@ func (s *Server) routes() {
 	s.handle("GET /api/v1/jobs/{id}", user, s.getJob)
 	s.handle("PUT /api/v1/jobs/{id}", opts{admin: true, audit: "job.update"}, s.updateJob)
 	s.handle("DELETE /api/v1/jobs/{id}", opts{admin: true, audit: "job.delete"}, s.deleteJob)
-	s.handle("POST /api/v1/jobs/{id}/runs", opts{audit: "job.trigger"}, s.triggerJob)
+	s.handle("POST /api/v1/jobs/{id}/runs", opts{perm: "job.trigger", audit: "job.trigger"}, s.triggerJob)
 	s.handle("GET /api/v1/runs", user, s.listRuns)
 	s.handle("GET /api/v1/runs/{id}", user, s.getRun)
 	s.handle("POST /api/v1/runs/{id}/cancel", opts{audit: "run.cancel"}, s.cancelRun)
@@ -342,6 +362,24 @@ func (s *Server) routes() {
 	// system（REQ-018、019）
 	s.handle("GET /api/v1/audit-logs", admin, s.auditLogs)
 	s.handle("GET /api/v1/health", pub, s.health)
+	// M3 弱网自适应 + 多 Provider（REQ-022、023）
+	s.handle("POST /api/v1/link/health", opts{perm: "link.health"}, s.linkHealth)
+	s.handle("GET /api/v1/providers/nodes", opts{perm: "provider.node"}, s.providerNodes)
+	s.handle("DELETE /api/v1/providers/nodes/{id}", opts{perm: "provider.node", audit: "provider.evict"}, s.evictProvider)
+	// M4 AI 步骤 / MCP / KB 适配层 / 报告回写（REQ-025～027）
+	s.handle("POST /api/v1/ai/steps/generate", opts{perm: "ai.steps", audit: "ai.steps.generate"}, s.aiGenerate)
+	s.handle("POST /api/v1/ai/steps/{id}/confirm", opts{perm: "ai.steps"}, s.aiConfirm)
+	s.handle("GET /api/v1/ai/clusters/{id}", opts{perm: "report.read"}, s.aiClusters)
+	s.handle("GET /api/v1/kb/health", user, s.kbHealth)
+	s.handle("GET /api/v1/kb/context/{project}", user, s.kbContext)
+	s.handle("GET /api/v1/kb/search", user, s.kbSearch)
+	s.handle("POST /api/v1/kb/attach", opts{perm: "kb.admin", audit: "kb.attach"}, s.kbAttach)
+	s.handle("POST /api/v1/kb/sync-report", opts{perm: "kb.admin", audit: "kb.sync-report"}, s.kbSyncReport)
+	s.handle("GET /api/v1/mcp/tools", opts{perm: "mcp.call"}, s.mcpTools)
+	s.handle("POST /api/v1/mcp/call", opts{perm: "mcp.call", audit: "mcp.call"}, s.mcpCall)
+	s.handle("GET /api/v1/writeback/targets", user, s.writebackTargets)
+	s.handle("POST /api/v1/runs/{id}/writeback", opts{perm: "writeback", audit: "writeback.send"}, s.writebackSend)
+	s.handle("GET /api/v1/runs/{id}/writeback", user, s.writebackLogs)
 
 	// WebSocket
 	s.mux.HandleFunc("GET /ws/devices/{id}/video", s.wsVideo)

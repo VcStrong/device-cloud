@@ -56,6 +56,12 @@ type Config struct {
 	JobEnvPassthrough []string `yaml:"job_env_passthrough"`
 	// RunQueueTimeout 任务项排队超过这个时间还拿不到设备就标成 blocked
 	RunQueueTimeout Dur `yaml:"run_queue_timeout"`
+
+	// M4 知识库适配层 / 报告回写（REQ-026、027）
+	KBMCPURL     string `yaml:"kb_mcp_url"`      // KB MCP 网关地址；空 = 未配置，走本地缓存降级
+	KBMCPToken   string `yaml:"kb_mcp_token"`    // 环境变量 DC_KB_MCP_TOKEN，机密不落库
+	ZentaoURL    string `yaml:"zentao_url"`      // 禅道地址（报告回写）
+	JenkinsURL   string `yaml:"jenkins_url"`     // Jenkins 地址
 }
 
 // Dur 支持 "30m" 这类写法。
@@ -130,6 +136,10 @@ func Load(path string) (*Config, error) {
 	env("DC_APPIUM", &c.AppiumPath)
 	env("DC_SCRCPY_SERVER", &c.ScrcpyPath)
 	env("DC_TIMEZONE", &c.Timezone)
+	env("DC_KB_MCP_URL", &c.KBMCPURL)
+	env("DC_KB_MCP_TOKEN", &c.KBMCPToken)
+	env("DC_ZENTAO_URL", &c.ZentaoURL)
+	env("DC_JENKINS_URL", &c.JenkinsURL)
 	if v := os.Getenv("DC_TRUSTED_PROXIES"); v != "" {
 		c.TrustedProxies = strings.Split(v, ",")
 	}

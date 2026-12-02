@@ -33,10 +33,11 @@ type Service struct {
 }
 
 type User struct {
-	ID       int64     `json:"id"`
-	Username string    `json:"username"`
-	Role     string    `json:"role"`
-	Created  time.Time `json:"createdAt"`
+	ID        int64     `json:"id"`
+	Username  string    `json:"username"`
+	Role      string    `json:"role"`
+	Workspace string    `json:"workspace"`
+	Created   time.Time `json:"createdAt"`
 }
 
 type Token struct {
@@ -96,7 +97,15 @@ func (s *Service) EnsureAdmin(username, password string) error {
 	return err
 }
 
+// Workspace 默认工作空间名。
+const WorkspaceDefault = "default"
+
 func (s *Service) CreateUser(username, password, role string) (*User, error) {
+	return s.CreateUserInWorkspace(username, password, role, WorkspaceDefault)
+}
+
+// CreateUserInWorkspace 新建用户并指定工作空间（REQ-021）。
+func (s *Service) CreateUserInWorkspace(username, password, role, workspace string) (*User, error) {
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return nil, errs.BadRequest("用户名不能为空")
@@ -104,15 +113,19 @@ func (s *Service) CreateUser(username, password, role string) (*User, error) {
 	if len(password) < 8 {
 		return nil, errs.BadRequest("密码至少 8 位")
 	}
-	if role != RoleAdmin && role != RoleMember {
-		return nil, errs.BadRequest("角色只能是 admin 或 member")
+	if !ValidRole(role) {
+		return nil, errs.BadRequest("角色不合法")
+	}
+	workspace = strings.TrimSpace(workspace)
+	if workspace == "" {
+		workspace = WorkspaceDefault
 	}
 	h, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, err
 	}
 	now := s.now()
-	res, err := s.db.Exec(`INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,?,?)`, username, string(h), role, store.T(now))
+	res, err := s.db.Exec(`INSERT INTO users(username,password_hash,role,workspace,created_at) VALUES(?,?,?,?,?)`, username, string(h), role, workspace, store.T(now))
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, errs.New(409, errs.CodeBadRequest, "用户名已存在")
@@ -120,13 +133,13 @@ func (s *Service) CreateUser(username, password, role string) (*User, error) {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &User{ID: id, Username: username, Role: role, Created: now.UTC()}, nil
+	return &User{ID: id, Username: username, Role: role, Workspace: workspace, Created: now.UTC()}, nil
 }
 
 func (s *Service) ListUsers(offset, limit int) ([]User, int, error) {
 	var total int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&total)
-	rows, err := s.db.Query(`SELECT id,username,role,created_at FROM users ORDER BY id LIMIT ? OFFSET ?`, limit, offset)
+	rows, err := s.db.Query(`SELECT id,username,role,workspace,created_at FROM users ORDER BY id LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -135,7 +148,7 @@ func (s *Service) ListUsers(offset, limit int) ([]User, int, error) {
 	for rows.Next() {
 		var u User
 		var c string
-		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &c); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.Workspace, &c); err != nil {
 			return nil, 0, err
 		}
 		u.Created = store.P(c)
@@ -147,7 +160,7 @@ func (s *Service) ListUsers(offset, limit int) ([]User, int, error) {
 func (s *Service) GetUser(id int64) (*User, error) {
 	var u User
 	var c string
-	err := s.db.QueryRow(`SELECT id,username,role,created_at FROM users WHERE id=?`, id).Scan(&u.ID, &u.Username, &u.Role, &c)
+	err := s.db.QueryRow(`SELECT id,username,role,workspace,created_at FROM users WHERE id=?`, id).Scan(&u.ID, &u.Username, &u.Role, &u.Workspace, &c)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errs.NotFound("用户不存在")
 	}
@@ -174,8 +187,8 @@ func (s *Service) Login(username, password string) (*LoginResult, error) {
 		locked sql.NullString
 		c      string
 	)
-	err := s.db.QueryRow(`SELECT id,username,role,password_hash,failed_count,locked_until,created_at FROM users WHERE username=?`, username).
-		Scan(&u.ID, &u.Username, &u.Role, &hash, &failed, &locked, &c)
+	err := s.db.QueryRow(`SELECT id,username,role,workspace,password_hash,failed_count,locked_until,created_at FROM users WHERE username=?`, username).
+		Scan(&u.ID, &u.Username, &u.Role, &u.Workspace, &hash, &failed, &locked, &c)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errs.Unauthorized("账号或密码错误")
 	}
@@ -336,4 +349,133 @@ func Ctx(ctx context.Context) *Principal {
 		return p
 	}
 	return System
+}
+
+// --- M3 权限审计（REQ-021）---
+
+// ChangePassword 自助改密：校验旧密码后更新，并清空失败计数（已通过的身份不再锁定）。
+func (s *Service) ChangePassword(userID int64, old, newPW string) error {
+	if len(newPW) < 8 {
+		return errs.BadRequest("新密码至少 8 位")
+	}
+	var hash string
+	if err := s.db.QueryRow(`SELECT password_hash FROM users WHERE id=?`, userID).Scan(&hash); err != nil {
+		return errs.NotFound("用户不存在")
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(old)) != nil {
+		return errs.Unauthorized("原密码不对")
+	}
+	return s.setPassword(userID, newPW)
+}
+
+// ResetPassword admin 重置他人密码（REQ-021）。
+func (s *Service) ResetPassword(userID int64, newPW string) error {
+	if len(newPW) < 8 {
+		return errs.BadRequest("新密码至少 8 位")
+	}
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE id=?`, userID).Scan(&n)
+	if n == 0 {
+		return errs.NotFound("用户不存在")
+	}
+	return s.setPassword(userID, newPW)
+}
+
+func (s *Service) setPassword(userID int64, pw string) error {
+	h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE users SET password_hash=?, failed_count=0, locked_until=NULL WHERE id=?`, string(h), userID)
+	return err
+}
+
+// UpdateUser 改角色 / 工作空间（REQ-021）。不能通过这里把最后一个 admin 降级。
+func (s *Service) UpdateUser(id int64, role, workspace string) error {
+	if role != "" && !ValidRole(role) {
+		return errs.BadRequest("角色不合法")
+	}
+	if role == RoleMember || role == RoleGuest || role == RoleTester {
+		var admins int
+		var cur string
+		_ = s.db.QueryRow(`SELECT role FROM users WHERE id=?`, id).Scan(&cur)
+		if cur == RoleAdmin {
+			_ = s.db.QueryRow(`SELECT COUNT(*) FROM users WHERE role=?`, RoleAdmin).Scan(&admins)
+			if admins <= 1 {
+				return errs.BadRequest("不能降级最后一个管理员")
+			}
+		}
+	}
+	if workspace != "" {
+		workspace = strings.TrimSpace(workspace)
+	}
+	var sets []string
+	var args []any
+	if role != "" {
+		sets = append(sets, "role=?")
+		args = append(args, role)
+	}
+	if workspace != "" {
+		sets = append(sets, "workspace=?")
+		args = append(args, workspace)
+	}
+	if len(sets) == 0 {
+		return nil
+	}
+	args = append(args, id)
+	_, err := s.db.Exec(`UPDATE users SET `+strings.Join(sets, ",")+` WHERE id=?`, args...)
+	return err
+}
+
+// RotateJWTSecret 轮换 JWT 签名密钥（REQ-021）：旧令牌全部失效，写入 settings 持久化。
+func (s *Service) RotateJWTSecret() error {
+	secret := RandomHex(32)
+	if err := s.db.SetSetting("jwt_secret", secret); err != nil {
+		return err
+	}
+	s.secret = []byte(secret)
+	return nil
+}
+
+// RotateToken 轮换一条 API Token：作废旧 hash、返回新明文（REQ-021）。
+func (s *Service) RotateToken(id int64) (string, error) {
+	var name string
+	var uid int64
+	if err := s.db.QueryRow(`SELECT name,user_id FROM api_tokens WHERE id=?`, id).Scan(&name, &uid); err != nil {
+		return "", errs.NotFound("Token 不存在")
+	}
+	plain := TokenPrefix + RandomHex(24)
+	if _, err := s.db.Exec(`UPDATE api_tokens SET token_hash=?, last_used_at=NULL WHERE id=?`, hashToken(plain), id); err != nil {
+		return "", err
+	}
+	return plain, nil
+}
+
+// ListWorkspaces 工作空间列表（REQ-021）。
+func (s *Service) ListWorkspaces() ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT workspace FROM users ORDER BY workspace`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// SignToken 为当前用户签发新 JWT（密钥轮换后调用方续用；不校验密码）。
+func (s *Service) SignToken(u *User) (*LoginResult, error) {
+	exp := s.now().Add(s.ttl).UTC().Truncate(time.Second)
+	claims := jwt.MapClaims{"sub": u.ID, "name": u.Username, "role": u.Role, "workspace": u.Workspace, "exp": exp.Unix(), "iat": s.now().Unix()}
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(s.secret)
+	if err != nil {
+		return nil, err
+	}
+	return &LoginResult{Token: tok, ExpiresAt: exp, User: *u}, nil
 }

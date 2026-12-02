@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/VcStrong/device-cloud/internal/apk"
+	"github.com/VcStrong/device-cloud/internal/auth"
 	"github.com/VcStrong/device-cloud/internal/device"
 	"github.com/VcStrong/device-cloud/internal/devops"
 	"github.com/VcStrong/device-cloud/internal/errs"
@@ -38,6 +39,7 @@ func (s *Server) listDevices(c *Ctx) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	maskSerials(c.P, items)
 	return Page{Items: items, Total: total, Page: page, PageSize: size}, nil
 }
 
@@ -46,7 +48,26 @@ func (s *Server) getDevice(c *Ctx) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.Devices.Get(id)
+	d, err := s.Devices.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	maskSerials(c.P, []*device.Device{d})
+	return d, nil
+}
+
+// maskSerials 非设备管理员隐藏完整 serial / adbSerial（REQ-021 标识脱敏）。
+func maskSerials(p *auth.Principal, items []*device.Device) {
+	if p != nil && auth.CanSeeSerial(p.Role) {
+		return
+	}
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		it.Serial = auth.MaskSerial(it.Serial)
+		it.AdbSerial = auth.MaskSerial(it.AdbSerial)
+	}
 }
 
 func (s *Server) patchDevice(c *Ctx) (any, error) {
