@@ -108,6 +108,9 @@ func (a *Agent) trackLoop(ctx context.Context) {
 	}
 }
 
+// collectRetryWait 无线连接采集失败后的重试间隔（测试里调小）。
+var collectRetryWait = time.Second
+
 func (a *Agent) onDevices(ctx context.Context, list []adb.Entry) {
 	present := map[string]string{}
 	for _, e := range list {
@@ -148,6 +151,24 @@ func (a *Agent) onDevices(ctx context.Context, list []adb.Entry) {
 
 func (a *Agent) collectNew(ctx context.Context, e adb.Entry) {
 	r, err := CollectFull(ctx, a.ADB, e.Serial)
+	// 无线连接（ip:port）必须读到真实序列号才能和 USB 那条归到同一台设备；
+	// 读不到（多半是手机 adbd 正在重启）就重试，仍读不到则不登记，免得设备墙多出一张以 ip:port 命名的假卡片。
+	if strings.Contains(e.Serial, ":") {
+		for i := 0; i < 3 && (err != nil || r.Serial == e.Serial) && ctx.Err() == nil; i++ {
+			select {
+			case <-ctx.Done():
+			case <-time.After(collectRetryWait):
+			}
+			r, err = CollectFull(ctx, a.ADB, e.Serial)
+		}
+		if err != nil || r.Serial == e.Serial {
+			slog.Warn("无线连接读不到设备序列号，先不登记", "serial", e.Serial, "err", err)
+			a.mu.Lock()
+			delete(a.pending, e.Serial)
+			a.mu.Unlock()
+			return
+		}
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.pending, e.Serial)

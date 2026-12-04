@@ -40,6 +40,8 @@ type Client interface {
 	Forward(ctx context.Context, serial, local, remote string) error
 	ForwardRemove(ctx context.Context, serial, local string) error
 	Connect(ctx context.Context, addr string) error
+	// Disconnect 断开一条无线连接（adb disconnect ip:port）；本来就没连也不算错。
+	Disconnect(ctx context.Context, addr string) error
 	Reconnect(ctx context.Context, serial string) error
 	// Pair Android 11+ 无线调试配对：addr 是「无线调试 → 使用配对码配对设备」里的 ip:port，code 是 6 位配对码。
 	Pair(ctx context.Context, addr, code string) error
@@ -196,6 +198,11 @@ func (e *Exec) Connect(ctx context.Context, addr string) error {
 		return errors.New(strings.TrimSpace(string(b)))
 	}
 	return err
+}
+
+func (e *Exec) Disconnect(ctx context.Context, addr string) error {
+	_, _ = e.run(ctx, "", "disconnect", addr)
+	return ctx.Err()
 }
 
 func (e *Exec) Reconnect(ctx context.Context, serial string) error {

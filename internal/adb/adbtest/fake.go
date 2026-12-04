@@ -48,6 +48,11 @@ type Fake struct {
 	NoIP bool
 	// FailConnects 前 N 次 adb connect 失败（模拟 adbd 重启中）
 	FailConnects int
+	// StaleAddrs 这些地址在 adb server 里留着失效的旧连接：connect 回「already connected」但命令执行不了，
+	// 要先 disconnect 才能真正连上（模拟手机 adbd 重启后的残留连接）
+	StaleAddrs map[string]bool
+	// DeadAddrs 这些地址连得上但执行不了命令（模拟手机拔线后关闭了调试）
+	DeadAddrs map[string]bool
 	// OnShell 每次 shell 调用时回调（测试里模拟控制程序被拉起后的行为）
 	OnShell func(serial, cmd string)
 }
@@ -317,6 +322,25 @@ func (f *Fake) Connect(ctx context.Context, addr string) error {
 	if f.FailConnects > 0 {
 		f.FailConnects--
 		return errors.New("failed to connect to " + addr + ": Connection refused")
+	}
+	f.mu.Lock()
+	stale, dead := f.StaleAddrs[addr], f.DeadAddrs[addr]
+	_, has := f.devs[addr]
+	f.mu.Unlock()
+	if !stale && !dead && !has {
+		f.Plug(Dev{Serial: addr})
+	}
+	return nil
+}
+
+func (f *Fake) Disconnect(ctx context.Context, addr string) error {
+	f.log("disconnect " + addr)
+	f.mu.Lock()
+	delete(f.StaleAddrs, addr)
+	_, has := f.devs[addr]
+	f.mu.Unlock()
+	if has {
+		f.Unplug(addr)
 	}
 	return nil
 }

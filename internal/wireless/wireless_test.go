@@ -84,7 +84,10 @@ func TestConvertUSBToWireless(t *testing.T) {
 	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S3','S3','offline',1,?)`, store.Now())
 	// adb tcpip / install 走 USB；拉起控制程序走无线地址
 	fake.Plug(adbtest.Dev{Serial: "S1"})
-	fake.Plug(adbtest.Dev{Serial: "192.168.1.50:5555"})
+	// 上一次留下的旧无线连接：connect 会回 already connected，但其实已经失效
+	fake.StaleAddrs = map[string]bool{"192.168.1.50:5555": true}
+	retryWait = time.Millisecond
+	t.Cleanup(func() { retryWait = time.Second })
 	results, err := s.ConvertUSBToWireless(context.Background(), []int64{1, 2, 3}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +98,7 @@ func TestConvertUSBToWireless(t *testing.T) {
 	if results[1].OK || results[2].OK {
 		t.Fatalf("wireless/offline devices should be skipped: %+v", results)
 	}
-	if !fake.Called("tcpip S1 5555") || !fake.Called("connect 192.168.1.50:5555") || !fake.Called("install S1") {
+	if !fake.Called("tcpip S1 5555") || !fake.Called("disconnect 192.168.1.50:5555") || !fake.Called("connect 192.168.1.50:5555") || !fake.Called("shell 192.168.1.50:5555 echo ok") || !fake.Called("install S1") {
 		t.Fatalf("adb calls missing: %v", fake.Calls)
 	}
 	found := false
@@ -160,6 +163,48 @@ func TestConvertUSBToWirelessNoWifi(t *testing.T) {
 	results, _ := s.ConvertUSBToWireless(context.Background(), []int64{1}, 0)
 	if len(results) != 1 || results[0].OK || !strings.Contains(results[0].Message, "同一个 Wi-Fi") || strings.Contains(results[0].Message, "手动连接") {
 		t.Fatalf("no-wifi message: %+v", results)
+	}
+}
+
+// 用户反馈「显示转无线成功，但瞬间离线」：连得上但执行不了命令时不能报成功。
+func TestConvertUSBToWirelessDeadLinkIsNotSuccess(t *testing.T) {
+	retryWait = time.Millisecond
+	t.Cleanup(func() { retryWait = time.Second })
+	s, fake := newSvc(t)
+	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S1','S1','online',1,?)`, store.Now())
+	fake.Plug(adbtest.Dev{Serial: "S1"})
+	fake.DeadAddrs = map[string]bool{"192.168.1.50:5555": true}
+	results, _ := s.ConvertUSBToWireless(context.Background(), []int64{1}, 0)
+	if len(results) != 1 || results[0].OK || !strings.Contains(results[0].Message, "线先别拔") {
+		t.Fatalf("dead link must not be reported as success: %+v", results)
+	}
+	if devs, _ := s.ListDevices(); len(devs) != 0 {
+		t.Fatalf("dead link should not be remembered: %+v", devs)
+	}
+}
+
+// 标着在线的无线设备悄悄掉线后，重连循环要能发现并重新连上。
+func TestReconnectDetectsSilentDrop(t *testing.T) {
+	retryWait = time.Millisecond
+	t.Cleanup(func() { retryWait = time.Second })
+	s, fake := newSvc(t)
+	_ = s.remember(context.Background(), "192.168.1.9:5555", "S9", "", "", "", "default", 0)
+	_, _ = s.db.Exec(`UPDATE wireless_devices SET status=?`, DevOnline)
+	fake.StaleAddrs = map[string]bool{"192.168.1.9:5555": true} // 连接已失效，但库里还标着在线
+	s.Reconnect(context.Background())
+	if !fake.Called("disconnect 192.168.1.9:5555") || !fake.Called("connect 192.168.1.9:5555") {
+		t.Fatalf("silent drop not reconnected: %v", fake.Calls)
+	}
+	devs, _ := s.ListDevices()
+	if len(devs) != 1 || devs[0].Status != DevOnline {
+		t.Fatalf("should be online again: %+v", devs)
+	}
+	// 手机彻底连不上：标成离线
+	fake.Unplug("192.168.1.9:5555")
+	fake.DeadAddrs = map[string]bool{"192.168.1.9:5555": true}
+	s.Reconnect(context.Background())
+	if devs, _ = s.ListDevices(); devs[0].Status != DevOffline {
+		t.Fatalf("should be offline: %+v", devs)
 	}
 }
 

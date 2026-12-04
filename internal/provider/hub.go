@@ -368,6 +368,7 @@ func (r *remoteClient) Forward(ctx context.Context, serial, local, remote string
 }
 func (r *remoteClient) ForwardRemove(ctx context.Context, serial, local string) error { return nil }
 func (r *remoteClient) Connect(ctx context.Context, addr string) error                { return errRemoteUnsupported }
+func (r *remoteClient) Disconnect(ctx context.Context, addr string) error             { return errRemoteUnsupported }
 func (r *remoteClient) Reconnect(ctx context.Context, serial string) error {
 	return errRemoteUnsupported
 }

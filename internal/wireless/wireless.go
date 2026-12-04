@@ -286,10 +286,33 @@ func normalizeAddr(in RegisterInput) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
+// alive 真的在这条无线连接上执行一条命令：adb connect 回「已连接」不代表连接可用。
+func (s *Service) alive(ctx context.Context, addr string) bool {
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, _, err := s.adb.Shell(pctx, addr, "echo ok")
+	return err == nil && strings.Contains(out, "ok")
+}
+
+// connect 连上并确认可用。adb server 里可能留着失效的旧连接（手机 adbd 重启、换过网络后），
+// 这时 adb connect 只会回「already connected」而不会真的重连，所以先断开再连，最后实际跑一条命令验证。
 func (s *Service) connect(ctx context.Context, addr string) error {
+	if s.alive(ctx, addr) {
+		return nil
+	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return s.adb.Connect(cctx, addr)
+	_ = s.adb.Disconnect(cctx, addr)
+	if err := s.adb.Connect(cctx, addr); err != nil {
+		return err
+	}
+	for i := 0; i < 3; i++ { // 刚连上要一小会儿才从 connecting 变成 device
+		if s.alive(ctx, addr) {
+			return nil
+		}
+		s.wait(ctx, retryWait/2)
+	}
+	return errors.New("已连上 " + addr + " 但执行不了命令（手机可能关闭了调试或还没授权这台电脑）")
 }
 
 // --- 配对 / USB 转无线 ---
@@ -414,18 +437,19 @@ func (s *Service) Forget(id int64) (bool, error) {
 
 // Reconnect 对所有非 online 的记忆地址重试 adb connect。
 func (s *Service) Reconnect(ctx context.Context) {
-	rows, err := s.db.Query(`SELECT id,addr FROM wireless_devices WHERE status!=? AND addr!=''`, DevOnline)
+	// 标着在线的也要查：Wi-Fi 断过、手机重启后连接会悄悄失效，不查就永远不会重连
+	rows, err := s.db.Query(`SELECT id,addr,status FROM wireless_devices WHERE addr!=''`)
 	if err != nil {
 		return
 	}
 	type item struct {
-		id   int64
-		addr string
+		id           int64
+		addr, status string
 	}
 	var todo []item
 	for rows.Next() {
 		var it item
-		if rows.Scan(&it.id, &it.addr) == nil {
+		if rows.Scan(&it.id, &it.addr, &it.status) == nil {
 			todo = append(todo, it)
 		}
 	}
@@ -434,8 +458,14 @@ func (s *Service) Reconnect(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if s.alive(ctx, it.addr) {
+			_, _ = s.db.Exec(`UPDATE wireless_devices SET status=?,last_seen_at=? WHERE id=?`, DevOnline, store.Now(), it.id)
+			continue
+		}
 		if err := s.connect(ctx, it.addr); err != nil {
-			_, _ = s.db.Exec(`UPDATE wireless_devices SET status=? WHERE id=?`, DevOffline, it.id)
+			if it.status != DevOffline {
+				_, _ = s.db.Exec(`UPDATE wireless_devices SET status=? WHERE id=?`, DevOffline, it.id)
+			}
 			continue
 		}
 		_, _ = s.db.Exec(`UPDATE wireless_devices SET status=?,last_seen_at=? WHERE id=?`, DevOnline, store.Now(), it.id)
@@ -596,8 +626,14 @@ func (s *Service) ConvertUSBToWireless(ctx context.Context, deviceIDs []int64, p
 			continue
 		}
 		// 3) 连接：手机上的 adbd 刚重启，头一两秒可能连不上，重试几次
-		if err := s.connectRetry(ctx, addr, 6); err != nil {
-			r.Message = "已开启无线调试，但连不上 " + addr + "：请确认手机和这台电脑在同一个 Wi-Fi（没有开 AP 隔离 / 访客网络），再点一次"
+		// adb server 里若留着这台手机的旧无线连接，它会在 adbd 重启的瞬间还「活着」一下，
+		// 不能拿它当成功：先断掉、等 adbd 重启完，再重新连并验证。
+		dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = s.adb.Disconnect(dctx, addr)
+		dcancel()
+		s.wait(ctx, retryWait)
+		if err := s.connectRetry(ctx, addr, 8); err != nil {
+			r.Message = "已开启无线调试，但连不上 " + addr + "：请确认手机和这台电脑在同一个 Wi-Fi（没有开 AP 隔离 / 访客网络），再点一次。线先别拔"
 			out = append(out, r)
 			continue
 		}
@@ -614,7 +650,7 @@ func (s *Service) ConvertUSBToWireless(ctx context.Context, deviceIDs []int64, p
 			continue
 		}
 		r.OK = true
-		r.Message = "一键转无线成功" + installed
+		r.Message = "一键转无线成功，已验证无线连接可用，可以拔线" + installed
 		s.publish("wireless.usb-converted", map[string]any{"deviceId": id, "addr": addr})
 		out = append(out, r)
 	}
