@@ -300,3 +300,9 @@ section.card { padding: 4px 16px 16px; }
 
 .report-left .pager { flex-wrap: wrap; justify-content: flex-start; gap: 4px; }
 .report-left .pager select { display: none; }
+
+/* 一键转无线（REQ-028） */
+.usb-list label.card { cursor: pointer; padding: 8px 10px; margin: 0; }
+.usb-ok { color: #15803d; }
+.usb-fail { color: var(--err); }
+.conn-tag.conn-usb { background: #fff7ed; color: #c2410c; }

@@ -193,10 +193,10 @@ const devices = [
   { id: 2, serial: 'MI14XX', alias: '机柜A-02', brand: 'Xiaomi', model: '小米 14', androidVersion: '15', sdk: 35, width: 1200, height: 2670, battery: 61, network: 'Wi-Fi', status: 'leased', tags: ['机柜A'], groupIds: [1], lease: { id: 91, holder: 'alice', purpose: 'manual', expiresAt: iso(now + 20 * 60e3) } },
   { id: 3, serial: 'OPR11', alias: '', brand: 'OPPO', model: 'R11', androidVersion: '8.1', sdk: 27, width: 1080, height: 1920, battery: 0, network: '', status: 'offline', offlineSince: iso(now - 2 * 3600e3), tags: [], groupIds: [], lease: null },
   { id: 4, serial: 'VX90', alias: '', brand: 'vivo', model: 'X90', androidVersion: '14', sdk: 34, width: 1260, height: 2800, battery: 77, network: '5G', status: 'running', tags: ['5G'], groupIds: [1], lease: { id: 92, holder: 'ci-token', purpose: 'job', expiresAt: iso(now + 9 * 60e3) } },
-  { id: 5, serial: 'K60', alias: '', brand: 'Redmi', model: 'K60', androidVersion: '15', sdk: 35, width: 1440, height: 3200, battery: 93, network: 'Wi-Fi', status: 'idle', tags: [], groupIds: [1], lease: null },
+  { id: 5, serial: 'K60', adbSerial: 'K60', alias: '', brand: 'Redmi', model: 'K60', androidVersion: '15', sdk: 35, width: 1440, height: 3200, battery: 93, network: 'Wi-Fi', status: 'idle', tags: [], groupIds: [1], lease: null },
   { id: 6, serial: 'HWP60', alias: '', brand: 'HUAWEI', model: 'P60', androidVersion: '12', sdk: 31, width: 1220, height: 2700, battery: 40, network: 'Wi-Fi', status: 'maintenance', maintenance: true, tags: ['折叠屏'], groupIds: [], lease: null },
   { id: 7, serial: 'emulator-5554', alias: '', brand: 'Samsung', model: 'Galaxy S23', androidVersion: '14', sdk: 34, width: 1080, height: 2340, battery: 55, network: 'Wi-Fi', status: 'unauthorized', tags: [], groupIds: [], lease: null },
-  { id: 8, serial: 'OPFIND', alias: '', brand: 'OPPO', model: 'Find X7', androidVersion: '14', sdk: 34, width: 1264, height: 2780, battery: 68, network: 'Wi-Fi', status: 'idle', tags: [], groupIds: [1], lease: null },
+  { id: 8, serial: 'OPFIND', adbSerial: '192.168.1.48:5555', alias: '', brand: 'OPPO', model: 'Find X7', androidVersion: '14', sdk: 34, width: 1264, height: 2780, battery: 68, network: 'Wi-Fi', status: 'idle', tags: [], groupIds: [1], lease: null },
 ];
 const env = (data, code = 0, message = 'ok') => ({ status: code === 0 ? 200 : Math.floor(code / 100), contentType: 'application/json', body: JSON.stringify({ code, message, data }) });
 let myLease = null;
@@ -252,6 +252,7 @@ await ctx.route('**/api/v1/**', async (route) => {
   if ((mm = p.match(/^\/devices\/(\d+)$/))) return route.fulfill(env(devices.find((d) => d.id === Number(mm[1]))));
   if (p.match(/^\/devices\/\d+\/apps$/)) return route.fulfill(env([{ package: 'com.example.shop', versionCode: 128 }, { package: 'com.tencent.mm', versionCode: 2780 }, { package: 'com.android.chrome', versionCode: 6100 }]));
   if (p.match(/^\/devices\/\d+\/perf$/)) return route.fulfill(env(Array.from({ length: 60 }, (_, i) => ({ at: iso(now - (60 - i) * 10e3), cpu: 30 + 15 * Math.sin(i / 5), mem: 52 + i / 10, battery: 82, temp: 34 + Math.sin(i / 9) }))));
+  if (p === '/wireless/usb-to-wireless') return route.fulfill(env({ results: (body?.deviceIds || []).map((id) => ({ deviceId: id, ok: true, addr: `192.168.1.${40 + id}:5555`, message: '一键转无线成功；已装控制程序' })) }));
   if (p === '/groups') return route.fulfill(env([{ id: 1, name: '兼容性回归组', deviceCount: 5 }]));
   if (p === '/leases' && m === 'GET') return route.fulfill(env(myLease ? [myLease] : []));
   if ((mm = p.match(/^\/devices\/(\d+)\/screenshot$/))) return route.fulfill(env({ id: 310, kind: 'screenshot', name: `screenshot-${mm[1]}.png`, size: 120000 }));
@@ -363,6 +364,23 @@ try {
   const barText = await mock.textContent('.batch-bar');
   check('批量条「已选 N 台」并提示不可用设备', barText.includes('已选 3 台') && barText.includes('2 台不可用') && barText.includes('alice'), barText.slice(0, 80));
   await shotM('10-devicewall');
+  // 一键转无线（REQ-028）：不用先勾选，常驻按钮点开就列出线连的手机
+  check('设备墙常驻「一键转无线」按钮并显示线连台数', (await mock.textContent('.usb-wireless-btn')).includes('1 台线连'), await mock.textContent('.usb-wireless-btn'));
+  check('卡片标出 USB / 无线连接方式', (await mock.textContent('.device-card[data-id="5"] .conn-tag')) === 'USB' && (await mock.textContent('.device-card[data-id="8"] .conn-tag')) === '无线');
+  await mock.click('.usb-wireless-btn');
+  await mock.waitForSelector('.modal .usb-list input[type=checkbox]');
+  check('弹窗自动列出线连设备并默认全选', (await mock.$$('.modal .usb-list input[type=checkbox]')).length === 1 && await mock.$eval('.modal .usb-list input[type=checkbox]', (i) => i.checked) && (await mock.textContent('.modal .usb-list')).includes('Redmi K60'));
+  await shotM('10b-usb-to-wireless');
+  const tUsb = Date.now();
+  await mock.click('.modal .btn-primary >> text=一键转无线');
+  await mock.waitForSelector('.modal .usb-results');
+  const usbCall = callsSince(tUsb, /POST \/wireless\/usb-to-wireless/)[0];
+  check('一键转无线只提交 deviceIds，逐台显示结果', JSON.stringify(usbCall?.body?.deviceIds) === '[5]' && (await mock.textContent('.modal .usb-results')).includes('一键转无线成功'), await mock.textContent('.modal .usb-results'));
+  await mock.click('.modal [aria-label=关闭]');
+  await mock.click('text=＋ 添加设备');
+  await mock.waitForSelector('.modal .seg-btn.active');
+  check('「＋ 添加设备」默认打开「USB 转无线」页签', (await mock.textContent('.modal .seg-btn.active')) === 'USB 转无线');
+  await mock.click('.modal [aria-label=关闭]');
   await mock.selectOption('select[aria-label=品牌]', 'OPPO');
   await mock.waitForFunction(() => document.querySelectorAll('.device-card').length === 2);
   check('品牌筛选写进 URL', mock.url().includes('brand=OPPO'));

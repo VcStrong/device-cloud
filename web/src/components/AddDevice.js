@@ -1,27 +1,38 @@
-// 「＋ 添加设备」：扫码注册 / Android 11+ 无线配对 / Android 10- USB 转无线 / 局域网发现 / 已注册设备。
+// 「＋ 添加设备」：USB 一键转无线（自动列出线连设备）/ 扫码注册 / Android 11+ 无线配对 / Android 10- USB 转无线 / 局域网发现 / 已注册设备。
 import { h, mount } from '../lib/dom.js';
 import { openModal, confirmDialog } from './Modal.js';
 import { toast, toastError } from './Toast.js';
 import { qrSVG } from '../lib/qr.js';
 import * as api from '../api/wireless.js';
+import { listDevices } from '../api/devices.js';
+import { usbConvertible } from '../lib/devices.js';
+import { deviceLabel } from '../lib/format.js';
 
 const TABS = [
+  ['usb', 'USB 转无线'],
   ['qr', '扫码注册'],
   ['pair', '无线配对'],
   ['discover', '局域网发现'],
   ['devices', '已注册设备'],
 ];
 
-/** @param {()=>void} [onChanged] 设备列表刷新回调 */
-export function addDeviceDialog(onChanged) {
-  let tab = 'qr';
+/**
+ * @param {()=>void} [onChanged] 设备列表刷新回调
+ * @param {{tab?:string}} [opts] tab 指定打开时的页签（默认「USB 转无线」）
+ */
+export function addDeviceDialog(onChanged, opts = {}) {
+  let tab = TABS.some(([k]) => k === opts.tab) ? opts.tab : 'usb';
+  let usbList = [];          // 线连在线的设备
+  const usbPicked = new Set(); // 勾选的 deviceId
+  let usbResults = null;     // 上一次转换逐台结果
+  let usbBusy = false;
   let enrolled = null; // {token, qr, enrollUrl, expiresAt}
   let discovered = [];
   let remembered = [];
   const content = h('div.add-device');
   const tabsEl = h('div.seg');
   const m = openModal({
-    title: '＋ 添加设备（无线 / 扫码注册）',
+    title: '＋ 添加设备（USB 转无线 / 扫码 / 无线配对）',
     wide: true,
     body: h('div.stack', tabsEl, content,
       h('p.muted', '仅 Android + 同一内网；iOS 与跨网段 relay 暂不支持。')),
@@ -38,6 +49,7 @@ export function addDeviceDialog(onChanged) {
     renderTabs();
     mount(content, h('div.pad.muted', '加载中…'));
     try {
+      if (tab === 'usb') return await renderUSB(true);
       if (tab === 'qr') return renderQR();
       if (tab === 'pair') return renderPair();
       if (tab === 'discover') return renderDiscover();
@@ -45,6 +57,57 @@ export function addDeviceDialog(onChanged) {
     } catch (e) {
       mount(content, h('div.pad', h('p.state-error', e.message || String(e))));
     }
+  }
+
+  // 已线连的手机：自动列出来、默认全选，点一下就转，不用找设备号
+  async function loadUSB() {
+    const all = [];
+    for (let page = 1; page < 50; page++) {
+      const res = await listDevices({ page, pageSize: 100 });
+      all.push(...(res.items || []));
+      if (all.length >= res.total || !(res.items || []).length) break;
+    }
+    usbList = usbConvertible(all);
+    usbPicked.clear();
+    for (const d of usbList) usbPicked.add(d.id);
+  }
+
+  async function convertUSB() {
+    const ids = usbList.filter((d) => usbPicked.has(d.id)).map((d) => d.id);
+    if (!ids.length || usbBusy) return;
+    usbBusy = true;
+    renderUSB(false);
+    try {
+      const r = await api.usbToWireless(ids);
+      usbResults = r.results || [];
+      const good = usbResults.filter((x) => x.ok).length;
+      toast(`已转无线 ${good}/${usbResults.length} 台`, good ? 'ok' : 'warn', 6000);
+      changed();
+    } catch (e) { toastError(e); }
+    usbBusy = false;
+    try { await loadUSB(); } catch { /* 列表刷新失败不影响结果展示 */ }
+    if (tab === 'usb') renderUSB(false);
+  }
+
+  async function renderUSB(reload) {
+    if (reload) { usbResults = null; await loadUSB(); }
+    if (tab !== 'usb') return;
+    const n = usbList.filter((d) => usbPicked.has(d.id)).length;
+    const nameOf = (r) => { const d = usbList.find((x) => x.id === r.deviceId); return d ? deviceLabel(d) : (r.serial || `设备 ${r.deviceId}`); };
+    mount(content, h('div.pad.stack',
+      h('p', '下面是已经用 USB 线连上的手机，默认全选，点「一键转无线」即可：平台自动开无线、连上并装好控制程序，完成后就能拔线。手机和这台电脑要连同一个 Wi-Fi / 内网。'),
+      usbList.length
+        ? h('div.stack.usb-list', ...usbList.map((d) => h('label.card.row',
+            h('input', { type: 'checkbox', checked: usbPicked.has(d.id), disabled: usbBusy, 'aria-label': `选择 ${deviceLabel(d)}`,
+              onchange: (e) => { if (e.target.checked) usbPicked.add(d.id); else usbPicked.delete(d.id); renderUSB(false); } }),
+            h('div.grow', h('strong', deviceLabel(d)), h('div.muted', `Android ${d.androidVersion || '?'} · USB 线连`)))))
+        : h('p.muted', usbResults ? '没有还在用 USB 线连的在线设备了。' : '没有检测到 USB 线连的在线设备：请用数据线接上手机并在手机上允许 USB 调试，再点「刷新」。'),
+      usbResults
+        ? h('div.stack.usb-results', ...usbResults.map((r) => h(`div.${r.ok ? 'usb-ok' : 'usb-fail'}`, `${r.ok ? '✓' : '✗'} ${nameOf(r)}：${r.message}${r.addr ? `（${r.addr}）` : ''}`)))
+        : null,
+      h('div.row',
+        h('button.btn.btn-primary', { disabled: !n || usbBusy, onclick: convertUSB }, usbBusy ? '正在转无线…' : `一键转无线（${n} 台）`),
+        h('button.btn.btn-ghost', { disabled: usbBusy, onclick: () => renderUSB(true).catch(toastError) }, '刷新'))));
   }
 
   async function genQR() {
@@ -65,7 +128,7 @@ export function addDeviceDialog(onChanged) {
     const exp = enrolled?.expiresAt ? new Date(enrolled.expiresAt).toLocaleString() : '';
     mount(content,
       h('div.pad.stack',
-        h('p', '手机上已连 USB 的设备，直接在设备墙勾选后点「一键转无线」即可——平台会自动开无线、装控制程序，不用填设备号。'),
+        h('p', '手机已经用 USB 线连着？切到「USB 转无线」页签，一键就能转。'),
         h('p', '新手机扫码后打开报名页 → 安装控制程序 → 自动上报型号 / 系统 / 序列号 / IP 完成注册。'),
         enrolled
           ? h('div.stack',

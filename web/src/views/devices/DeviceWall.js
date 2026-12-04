@@ -6,7 +6,7 @@ import { on } from '../../lib/bus.js';
 import { netState } from '../../lib/ws.js';
 import { session } from '../../lib/session.js';
 import { deviceLabel, fmtAgo, PURPOSE_TEXT } from '../../lib/format.js';
-import { unavailableReason, isOnline, heldByMe, statusText } from '../../lib/devices.js';
+import { unavailableReason, isOnline, heldByMe, statusText, isUsbDevice, usbConvertible } from '../../lib/devices.js';
 import { statusDot } from '../../components/StatusDot.js';
 import { emptyView, errorView } from '../../components/StateView.js';
 import { editDevice } from '../../components/DeviceEdit.js';
@@ -54,15 +54,21 @@ export function DeviceWall(el, { query }) {
   let searchTimer = 0;
   search.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => setFilter('q', search.value.trim()), 300); });
   const summary = h('span.summary.muted');
+  const canManage = ['admin', 'device_admin'].includes(session.user?.role);
+  // 常驻入口：不用先勾选，点开就列出所有线连的手机
+  const usbBtn = canManage
+    ? h('button.btn.btn-sm.usb-wireless-btn', { title: '把已用 USB 线连上的手机转成无线连接', onclick: () => addDeviceDialog(load, { tab: 'usb' }) }, '一键转无线')
+    : null;
   const grid = h('div.device-grid');
   const bar = h('div.batch-bar', { hidden: true });
 
   mount(el, h('div.page-wall',
     h('div.filter-bar', selVer, selBrand, selStatus, selGroup, search,
       h('button.btn.btn-ghost.btn-sm', { onclick: clearFilter }, '清空筛选'),
-      ['admin', 'device_admin'].includes(session.user?.role)
+      canManage
         ? h('button.btn.btn-primary.btn-sm', { onclick: () => addDeviceDialog(load) }, '＋ 添加设备')
         : null,
+      usbBtn,
       h('div.grow'), summary),
     grid, bar));
 
@@ -83,6 +89,7 @@ export function DeviceWall(el, { query }) {
       else if (d.status === 'leased' || d.status === 'running') c.busy++;
       if (isOnline(d)) c.online++;
     }
+    if (usbBtn) { const n = usbConvertible(allDevices).length; usbBtn.textContent = n ? `一键转无线（${n} 台线连）` : '一键转无线'; }
     summary.textContent = `全部 ${allDevices.length} · 在线 ${c.online} · 忙碌 ${c.busy} · 离线 ${c.offline}`;
   }
 
@@ -197,7 +204,8 @@ export function DeviceWall(el, { query }) {
           h('button.icon-btn', { title: '预约', 'aria-label': '预约', onclick: (e) => { e.stopPropagation(); reserveDialog(d); } }, '⏱'))),
       h('div.card-body',
         h('div.card-title', statusDot(d.maintenance ? 'maintenance' : d.status), h('b', deviceLabel(d))),
-        h('div.card-meta', `${d.alias ? `${d.brand} ${d.model} · ` : ''}Android ${d.androidVersion || '?'}`),
+        h('div.card-meta', h('span', `${d.alias ? `${d.brand} ${d.model} · ` : ''}Android ${d.androidVersion || '?'}`),
+          canManage && isOnline(d) && d.adbSerial ? h(`span.tag.conn-tag${isUsbDevice(d) ? '.conn-usb' : ''}`, isUsbDevice(d) ? 'USB' : '无线') : null),
         h('div.card-meta', h('span', d.width ? `${d.width}×${d.height}` : ''), h('span', d.battery != null && isOnline(d) ? `${d.charging ? '⚡' : ''}${d.battery}%` : statusText(d))),
         holder ? h('div.card-holder', `占用：${holder}`) : null,
         (d.tags || []).length ? h('div.tags', d.tags.map((t) => h('span.tag', t))) : null));

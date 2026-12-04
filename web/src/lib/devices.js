@@ -20,3 +20,8 @@ export function unavailableReason(d) {
 
 export const isOnline = (d) => ['idle', 'leased', 'running'].includes(d?.status);
 export const statusText = (d) => d.statusText || STATUS_TEXT[d.status] || d.status;
+
+/** 当前是不是 USB 线连（adbSerial 是 ip:port 或 mDNS 无线调试名的算无线） */
+export const isUsbDevice = (d) => !!d?.adbSerial && !d.adbSerial.includes(':') && !d.adbSerial.includes('_adb-tls-connect');
+/** 能一键转无线的设备：在线 + USB 线连 */
+export const usbConvertible = (list) => (list || []).filter((d) => isOnline(d) && isUsbDevice(d));
