@@ -217,11 +217,84 @@ func (e *Exec) Pair(ctx context.Context, addr, code string) error {
 	return err
 }
 
-// Tcpip 在 USB 设备上执行 `adb tcpip 5555`，再从 wlan0 取 IP，返回 ip:port。
+// ErrNoIP 已开启 TCP 模式，但从 adb 取不到手机的 Wi-Fi 地址（调用方可改用控制程序上报的地址）。
+var ErrNoIP = errors.New("取不到手机的 Wi-Fi 地址")
+
+// wifiIPCmds 依次尝试的取 IP 命令：不同厂商 / 系统版本支持的不一样，前面的更准。
+var wifiIPCmds = []string{
+	"ip -4 addr show wlan0",
+	"ip route",
+	"ifconfig wlan0",
+	"getprop dhcp.wlan0.ipaddress",
+	"ip -4 -o addr show scope global",
+}
+
+// ParseWifiIP 从 `ip addr` / `ip route` / `ifconfig` / `getprop` 的输出里挑出手机的局域网 IPv4。
+// 跳过回环、链路本地和蜂窝 / 虚拟网卡（rmnet、ccmni、dummy、tun、p2p）。
+func ParseWifiIP(out string) string {
+	usable := func(host string) bool {
+		host = strings.Split(host, "/")[0]
+		ip := net.ParseIP(host).To4()
+		return ip != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified()
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		low := strings.ToLower(line)
+		skip := false
+		for _, bad := range []string{"rmnet", "ccmni", "dummy", "tun", "p2p", "pdp", "seth"} {
+			if strings.Contains(low, bad) {
+				skip = true
+			}
+		}
+		if skip {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) == 1 && usable(f[0]) { // getprop 直接给 IP
+			return f[0]
+		}
+		for k, tok := range f {
+			switch {
+			case (tok == "inet" || tok == "src") && k+1 < len(f):
+				cand := strings.TrimPrefix(f[k+1], "addr:")
+				if usable(cand) {
+					return strings.Split(cand, "/")[0]
+				}
+			case strings.HasPrefix(tok, "addr:"):
+				if cand := strings.TrimPrefix(tok, "addr:"); usable(cand) {
+					return cand
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// WifiIP 取手机当前的局域网 IP；取不到返回空串。
+func (e *Exec) WifiIP(ctx context.Context, serial string) string {
+	for _, cmd := range wifiIPCmds {
+		out, err := e.run(ctx, serial, "shell", cmd)
+		if err != nil {
+			continue
+		}
+		if ip := ParseWifiIP(string(out)); ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+// Tcpip 在 USB 设备上执行 `adb tcpip 5555`，返回 ip:port。
+// IP 必须在切 TCP 模式之前取：`adb tcpip` 会让手机上的 adbd 重启，USB 会掉线几秒，
+// 这时再执行 shell 一定失败（以前就是这样报「取不到设备 IP」的）。
 func (e *Exec) Tcpip(ctx context.Context, serial string, port int) (string, error) {
 	if port <= 0 || port > 65535 {
 		port = 5555
 	}
+	ip := e.WifiIP(ctx, serial)
 	b, err := e.run(ctx, serial, "tcpip", strconv.Itoa(port))
 	if err != nil {
 		return "", err
@@ -229,35 +302,16 @@ func (e *Exec) Tcpip(ctx context.Context, serial string, port int) (string, erro
 	if strings.Contains(strings.ToLower(string(b)), "failed") {
 		return "", errors.New(strings.TrimSpace(string(b)))
 	}
-	ip := ""
-	// wlan0 优先；没有则退回任意非回环 IPv4（getprop 兼容老设备）。
-	for _, cmd := range []string{"ip -4 addr show wlan0", "getprop dhcp.wlan0.ipaddress"} {
-		out, oerr := e.run(ctx, serial, "shell", cmd)
-		if oerr != nil {
-			continue
+	// 之前没取到：等 adbd 重启回来再试几次
+	for i := 0; ip == "" && i < 6 && ctx.Err() == nil; i++ {
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
 		}
-		for _, line := range strings.Split(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			if !strings.HasPrefix(line, "inet ") && !strings.HasPrefix(line, "addr:") {
-				continue
-			}
-			for _, f := range strings.Fields(strings.ReplaceAll(line, "addr:", "")) {
-				host := strings.Split(f, "/")[0]
-				if net.ParseIP(host).To4() != nil && !strings.HasPrefix(host, "127.") {
-					ip = host
-					break
-				}
-			}
-			if ip != "" {
-				break
-			}
-		}
-		if ip != "" {
-			break
-		}
+		ip = e.WifiIP(ctx, serial)
 	}
 	if ip == "" {
-		return "", fmt.Errorf("已开启 TCP 模式（端口 %d），但取不到设备 IP，请在手机上查看 Wi-Fi 地址后手动连接", port)
+		return "", fmt.Errorf("已开启 TCP 模式（端口 %d），但%w", port, ErrNoIP)
 	}
 	return net.JoinHostPort(ip, strconv.Itoa(port)), nil
 }

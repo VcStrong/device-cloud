@@ -558,41 +558,54 @@ func (s *Service) ConvertUSBToWireless(ctx context.Context, deviceIDs []int64, p
 			out = append(out, r)
 			continue
 		}
-		tctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		addr, err := s.adb.Tcpip(tctx, usb, port)
-		cancel()
-		if err != nil {
-			r.Message = "开启 TCP 模式失败：" + err.Error()
-			out = append(out, r)
-			continue
-		}
-		if err := s.connect(ctx, addr); err != nil {
-			r.Message = "无线连接失败：" + err.Error()
-			out = append(out, r)
-			continue
-		}
-		r.Addr = addr
-		installed := ""
-		apkPath, cleanup, aerr := s.agentAPKFile()
-		if aerr == nil {
-			defer cleanup()
+		// 1) 先走 USB 把控制程序装上：USB 最稳，后面取不到 IP 时还要靠它上报地址
+		installed, agentOK := "", false
+		if apkPath, cleanup, aerr := s.agentAPKFile(); aerr == nil {
 			ictx, icancel := context.WithTimeout(ctx, 120*time.Second)
-			o, ierr := s.adb.Install(ictx, addr, apkPath, true)
+			o, ierr := s.adb.Install(ictx, usb, apkPath, true)
 			icancel()
+			cleanup()
 			if reason := adb.InstallFailure(o); reason != "" {
 				installed = "；控制程序安装失败：" + reason
 			} else if ierr != nil {
 				installed = "；控制程序安装失败：" + ierr.Error()
 			} else {
-				installed = "；已装控制程序"
-				// 拉起控制程序，传入平台地址 / 一次性令牌 / 设备序列号，让它自动注册并常驻心跳
-				_, plain, terr := s.CreateToken("usb-to-wireless", "default", providerID, 10*time.Minute)
-				if terr == nil {
-					q := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "") + "'" }
-					lctx, lcancel := context.WithTimeout(ctx, 8*time.Second)
-					_, _, _ = s.adb.Shell(lctx, addr, "am start -n com.vcstrong.devicecloud.agent/.MainActivity --es url "+q(s.baseURL)+" --es token "+q(plain)+" --es serial "+q(serial))
-					lcancel()
+				installed, agentOK = "；已装控制程序", true
+			}
+		}
+		// 2) 开无线调试端口并取手机地址；adb 取不到时让控制程序自己上报
+		tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		addr, err := s.adb.Tcpip(tctx, usb, port)
+		cancel()
+		registered := false
+		if err != nil && errors.Is(err, adb.ErrNoIP) {
+			if agentOK {
+				if a := s.addrViaAgent(ctx, usb, serial, providerID); a != "" {
+					addr, err, registered = a, nil, true
 				}
+			}
+			if err != nil {
+				r.Message = "手机没连 Wi-Fi，或和这台电脑不在同一个网络：让手机连上同一个 Wi-Fi 后再点一次即可（线先别拔）"
+				out = append(out, r)
+				continue
+			}
+		}
+		if err != nil {
+			r.Message = "开启无线调试失败：" + err.Error()
+			out = append(out, r)
+			continue
+		}
+		// 3) 连接：手机上的 adbd 刚重启，头一两秒可能连不上，重试几次
+		if err := s.connectRetry(ctx, addr, 6); err != nil {
+			r.Message = "已开启无线调试，但连不上 " + addr + "：请确认手机和这台电脑在同一个 Wi-Fi（没有开 AP 隔离 / 访客网络），再点一次"
+			out = append(out, r)
+			continue
+		}
+		r.Addr = addr
+		// 4) 拉起控制程序注册并常驻心跳（上一步靠它拿到地址的已经注册过）
+		if agentOK && !registered {
+			if _, plain, terr := s.CreateToken("usb-to-wireless", "default", providerID, 10*time.Minute); terr == nil {
+				s.launchAgent(ctx, addr, plain, serial)
 			}
 		}
 		if err := s.remember(ctx, addr, serial, "", "", "", "default", providerID); err != nil {
@@ -606,6 +619,66 @@ func (s *Service) ConvertUSBToWireless(ctx context.Context, deviceIDs []int64, p
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// retryWait 连接 / 轮询的间隔（测试里调小）。
+var retryWait = time.Second
+
+func (s *Service) wait(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
+// connectRetry adb connect，失败按间隔重试。
+func (s *Service) connectRetry(ctx context.Context, addr string, tries int) error {
+	var err error
+	for i := 0; i < tries; i++ {
+		if err = s.connect(ctx, addr); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		s.wait(ctx, retryWait)
+	}
+	return err
+}
+
+// launchAgent 在手机上拉起控制程序，传入平台地址 / 一次性令牌 / 设备序列号，让它自动注册并常驻心跳。
+func (s *Service) launchAgent(ctx context.Context, adbSerial, token, serial string) bool {
+	q := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "") + "'" }
+	lctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	_, code, err := s.adb.Shell(lctx, adbSerial, "am start -n com.vcstrong.devicecloud.agent/.MainActivity --es url "+q(s.baseURL)+" --es token "+q(token)+" --es serial "+q(serial))
+	return err == nil && code == 0
+}
+
+// addrViaAgent adb 取不到手机 IP 时的兜底：等 USB 回来 → 拉起控制程序 → 它用一次性令牌上报自己的 IP，
+// 平台按令牌查到地址。拿不到返回空串。
+func (s *Service) addrViaAgent(ctx context.Context, usb, serial string, providerID int64) string {
+	tok, plain, err := s.CreateToken("usb-to-wireless", "default", providerID, 10*time.Minute)
+	if err != nil {
+		return ""
+	}
+	launched := false
+	for i := 0; i < 10 && !launched && ctx.Err() == nil; i++ { // adb tcpip 之后 USB 要几秒才回来
+		if launched = s.launchAgent(ctx, usb, plain, serial); !launched {
+			s.wait(ctx, retryWait)
+		}
+	}
+	if !launched {
+		return ""
+	}
+	for i := 0; i < 20 && ctx.Err() == nil; i++ {
+		var addr string
+		if err := s.db.QueryRow(`SELECT addr FROM wireless_devices WHERE token_id=?`, tok.ID).Scan(&addr); err == nil && addr != "" {
+			return addr
+		}
+		s.wait(ctx, retryWait)
+	}
+	return ""
 }
 
 // HeartbeatInput 控制程序常驻心跳。

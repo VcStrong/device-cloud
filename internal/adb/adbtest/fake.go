@@ -44,6 +44,12 @@ type Fake struct {
 	brk       chan struct{}
 	// StartServerCalls adb start-server 被调用的次数
 	StartServerCalls int
+	// NoIP 模拟 adb tcpip 成功但取不到手机 IP
+	NoIP bool
+	// FailConnects 前 N 次 adb connect 失败（模拟 adbd 重启中）
+	FailConnects int
+	// OnShell 每次 shell 调用时回调（测试里模拟控制程序被拉起后的行为）
+	OnShell func(serial, cmd string)
 }
 
 func New() *Fake {
@@ -192,6 +198,9 @@ func (f *Fake) TrackDevices(ctx context.Context) (<-chan []adb.Entry, error) {
 
 func (f *Fake) Shell(ctx context.Context, serial, cmd string) (string, int, error) {
 	f.log("shell " + serial + " " + cmd)
+	if f.OnShell != nil {
+		f.OnShell(serial, cmd)
+	}
 	d, err := f.dev(serial)
 	if err != nil {
 		return "", 1, err
@@ -305,6 +314,10 @@ func (f *Fake) Forward(ctx context.Context, serial, local, remote string) error 
 func (f *Fake) ForwardRemove(ctx context.Context, serial, local string) error { return nil }
 func (f *Fake) Connect(ctx context.Context, addr string) error {
 	f.log("connect " + addr)
+	if f.FailConnects > 0 {
+		f.FailConnects--
+		return errors.New("failed to connect to " + addr + ": Connection refused")
+	}
 	return nil
 }
 func (f *Fake) Reconnect(ctx context.Context, serial string) error { return nil }
@@ -326,6 +339,9 @@ func (f *Fake) Tcpip(ctx context.Context, serial string, port int) (string, erro
 	}
 	if port <= 0 {
 		port = 5555
+	}
+	if f.NoIP {
+		return "", fmt.Errorf("已开启 TCP 模式（端口 %d），但%w", port, adb.ErrNoIP)
 	}
 	return "192.168.1.50:" + fmt.Sprint(port), nil
 }

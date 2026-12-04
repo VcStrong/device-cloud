@@ -82,7 +82,7 @@ func TestConvertUSBToWireless(t *testing.T) {
 	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S1','S1','online',1,?)`, store.Now())
 	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S2','192.168.1.60:5555','online',1,?)`, store.Now())
 	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S3','S3','offline',1,?)`, store.Now())
-	// adb tcpip 需要 USB 设备在线；install 需要目标地址已上线
+	// adb tcpip / install 走 USB；拉起控制程序走无线地址
 	fake.Plug(adbtest.Dev{Serial: "S1"})
 	fake.Plug(adbtest.Dev{Serial: "192.168.1.50:5555"})
 	results, err := s.ConvertUSBToWireless(context.Background(), []int64{1, 2, 3}, 0)
@@ -95,7 +95,7 @@ func TestConvertUSBToWireless(t *testing.T) {
 	if results[1].OK || results[2].OK {
 		t.Fatalf("wireless/offline devices should be skipped: %+v", results)
 	}
-	if !fake.Called("tcpip S1 5555") || !fake.Called("connect 192.168.1.50:5555") || !fake.Called("install 192.168.1.50:5555") {
+	if !fake.Called("tcpip S1 5555") || !fake.Called("connect 192.168.1.50:5555") || !fake.Called("install S1") {
 		t.Fatalf("adb calls missing: %v", fake.Calls)
 	}
 	found := false
@@ -110,6 +110,56 @@ func TestConvertUSBToWireless(t *testing.T) {
 	devs, _ := s.ListDevices()
 	if len(devs) != 1 || devs[0].Addr != "192.168.1.50:5555" {
 		t.Fatalf("not remembered: %+v", devs)
+	}
+}
+
+// adb 取不到手机 IP：改由装上的控制程序上报地址来连（用户说的「装群测 apk 来连接」）。
+func TestConvertUSBToWirelessViaAgent(t *testing.T) {
+	retryWait = 5 * time.Millisecond
+	t.Cleanup(func() { retryWait = time.Second })
+	s, fake := newSvc(t)
+	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S1','S1','online',1,?)`, store.Now())
+	fake.Plug(adbtest.Dev{Serial: "S1"})
+	fake.NoIP = true
+	fake.FailConnects = 2 // adbd 重启中，头两次连不上
+	fake.OnShell = func(serial, cmd string) {
+		i := strings.Index(cmd, "--es token '")
+		if serial != "S1" || i < 0 {
+			return
+		}
+		tok := cmd[i+len("--es token '"):]
+		tok = tok[:strings.Index(tok, "'")]
+		go func() { // 控制程序启动后上报自己的 Wi-Fi 地址
+			_, _ = s.Register(context.Background(), RegisterInput{Token: tok, Serial: "S1", Model: "Pixel 7", IP: "192.168.1.77", Port: 5555})
+		}()
+	}
+	results, err := s.ConvertUSBToWireless(context.Background(), []int64{1}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || !results[0].OK || results[0].Addr != "192.168.1.77:5555" {
+		t.Fatalf("agent fallback results: %+v calls=%v", results, fake.Calls)
+	}
+	if !fake.Called("install S1") || !fake.Called("connect 192.168.1.77:5555") {
+		t.Fatalf("adb calls missing: %v", fake.Calls)
+	}
+	devs, _ := s.ListDevices()
+	if len(devs) != 1 || devs[0].Addr != "192.168.1.77:5555" || devs[0].Model != "Pixel 7" {
+		t.Fatalf("not remembered: %+v", devs)
+	}
+}
+
+// 控制程序也没报上来（手机没连 Wi-Fi）：给出能照着做的提示，不让用户去找 IP。
+func TestConvertUSBToWirelessNoWifi(t *testing.T) {
+	retryWait = time.Millisecond
+	t.Cleanup(func() { retryWait = time.Second })
+	s, fake := newSvc(t)
+	_, _ = s.db.Exec(`INSERT INTO devices(serial,adb_serial,conn_state,provider_id,created_at) VALUES('S1','S1','online',1,?)`, store.Now())
+	fake.Plug(adbtest.Dev{Serial: "S1"})
+	fake.NoIP = true
+	results, _ := s.ConvertUSBToWireless(context.Background(), []int64{1}, 0)
+	if len(results) != 1 || results[0].OK || !strings.Contains(results[0].Message, "同一个 Wi-Fi") || strings.Contains(results[0].Message, "手动连接") {
+		t.Fatalf("no-wifi message: %+v", results)
 	}
 }
 
