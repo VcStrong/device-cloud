@@ -14,11 +14,14 @@ for f in "$BT/aapt2" "$BT/d8" "$BT/apksigner" "$BT/zipalign" "$PLATFORM/android.
 done
 command -v javac >/dev/null && command -v keytool >/dev/null && command -v zip >/dev/null || { echo "缺少 javac/keytool/zip" >&2; exit 1; }
 
-rm -rf "$OUT" && mkdir -p "$OUT/classes" "$(dirname "$APK")"
+# 签名密钥要固定：换了密钥，手机上已装的旧版就覆盖安装不了（INSTALL_FAILED_UPDATE_INCOMPATIBLE）
+mkdir -p "$OUT" "$(dirname "$APK")"
+find "$OUT" -mindepth 1 ! -name agent.jks -delete
+mkdir -p "$OUT/classes"
 
 echo "▸ javac"
 javac -nowarn -source 8 -target 8 -bootclasspath "$PLATFORM/android.jar" -d "$OUT/classes" \
-  $(find "$ROOT/agent-android/src" -name '*.java') 2>/dev/null
+  $(find "$ROOT/agent-android/src" -name '*.java')
 
 echo "▸ d8"
 "$BT/d8" --lib "$PLATFORM/android.jar" --output "$OUT" $(find "$OUT/classes" -name '*.class')
@@ -26,13 +29,13 @@ echo "▸ d8"
 echo "▸ aapt2 link"
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$PLATFORM/android.jar" \
   --manifest "$ROOT/agent-android/AndroidManifest.xml" \
-  --min-sdk-version 24 --target-sdk-version 35 --version-code 1 --version-name 1.0
+  --min-sdk-version 24 --target-sdk-version 35 --version-code 2 --version-name 1.1
 
 (cd "$OUT" && zip -q base.apk classes.dex)
 "$BT/zipalign" -f 4 "$OUT/base.apk" "$OUT/aligned.apk"
 
 echo "▸ apksigner"
-keytool -genkeypair -keystore "$OUT/agent.jks" -storepass android -keypass android \
+[ -f "$OUT/agent.jks" ] || keytool -genkeypair -keystore "$OUT/agent.jks" -storepass android -keypass android \
   -alias dcagent -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DeviceCloud Agent" >/dev/null 2>&1
 "$BT/apksigner" sign --ks "$OUT/agent.jks" --ks-pass pass:android --key-pass pass:android \
   --out "$APK" "$OUT/aligned.apk"

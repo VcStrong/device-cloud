@@ -93,24 +93,27 @@ public class MainActivity extends Activity {
         return s == null ? "" : s.replaceAll("/+$", "");
     }
 
+    /** 手机的局域网 IPv4：优先 Wi-Fi 网卡（wlan*），其次有线 / 其他；跳过蜂窝和虚拟网卡，避免把流量地址报给平台。 */
     static String localIP() {
+        String fallback = "";
         try {
             java.util.Enumeration<java.net.NetworkInterface> nis = java.net.NetworkInterface.getNetworkInterfaces();
-            while (nis.hasMoreElements()) {
+            while (nis != null && nis.hasMoreElements()) {
                 java.net.NetworkInterface ni = nis.nextElement();
                 if (ni.isLoopback() || !ni.isUp()) continue;
+                String name = ni.getName() == null ? "" : ni.getName().toLowerCase();
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("dummy")
+                        || name.startsWith("tun") || name.startsWith("p2p") || name.startsWith("pdp")) continue;
                 java.util.Enumeration<InetAddress> addrs = ni.getInetAddresses();
                 while (addrs.hasMoreElements()) {
                     InetAddress a = addrs.nextElement();
-                    if (a instanceof java.net.Inet4Address && !a.isLoopbackAddress()) return a.getHostAddress();
+                    if (!(a instanceof java.net.Inet4Address) || a.isLoopbackAddress() || a.isLinkLocalAddress()) continue;
+                    if (name.startsWith("wlan")) return a.getHostAddress();
+                    if (fallback.length() == 0) fallback = a.getHostAddress();
                 }
             }
-        } catch (Exception ignored) { /* 再退回 getLocalHost */ }
-        try {
-            return InetAddress.getLocalHost().getHostAddress();
-        } catch (Exception e) {
-            return "";
-        }
+        } catch (Exception ignored) { /* 取不到就返回空，由平台提示连 Wi-Fi */ }
+        return fallback;
     }
 
     static String post(String url, String json) throws Exception {

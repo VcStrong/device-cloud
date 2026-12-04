@@ -13,8 +13,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
-/** 常驻心跳：每 30 秒把在线状态与电量/网络报给平台。 */
-class AgentService extends Service {
+/** 常驻心跳：每 30 秒把在线状态与电量/网络报给平台。必须是 public，否则系统实例化 Service 时会抛 IllegalAccessException。 */
+public class AgentService extends Service {
     private ScheduledExecutorService pool;
 
     @Override
